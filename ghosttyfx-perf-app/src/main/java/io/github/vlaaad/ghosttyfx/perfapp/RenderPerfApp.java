@@ -206,6 +206,19 @@ public final class RenderPerfApp {
         return concat(denseScreen(), kittyTransmission(true, 24, rgb(), z));
     }
 
+    private static byte[] imageGrid() {
+        var commands = new StringBuilder();
+        for (var row = 1; row <= 10; row++) {
+            for (var col = 1; col <= 20; col++) {
+                commands.append("\u001B[").append(row).append(';').append(col).append('H')
+                        .append("\u001B_Ga=p,i=1,p=").append((row - 1) * 20 + col)
+                        .append(",c=1,r=1,C=1,q=2;\u001B\\");
+            }
+        }
+        return concat(concat(emptyScreen(), kittyTransmission(false, 24, rgb(), 0)),
+                commands.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
     private static byte[] textUpdate() {
         return ("\u001B[H" + "text-update-".repeat(12)).getBytes(StandardCharsets.UTF_8);
     }
@@ -303,6 +316,10 @@ public final class RenderPerfApp {
         LINK_REFRESH,
         OSC8_REDRAW,
         TEXT_UPDATE,
+        WRITE_ONLY,
+        SELECTION_TEXT,
+        RESIZE,
+        KITTY_GRID,
         KITTY_ABOVE,
         KITTY_MIDDLE,
         RGB_RETRANSMIT,
@@ -312,7 +329,8 @@ public final class RenderPerfApp {
         byte[] preload() {
             return switch (this) {
                 case EMPTY_REDRAW -> emptyScreen();
-                case DENSE_REDRAW, TEXT_UPDATE -> denseScreen();
+                case DENSE_REDRAW, TEXT_UPDATE, WRITE_ONLY, SELECTION_TEXT, RESIZE -> denseScreen();
+                case KITTY_GRID -> imageGrid();
                 case LINK_REDRAW, LINK_REFRESH -> linkScreen();
                 case OSC8_REDRAW -> osc8Screen();
                 case KITTY_ABOVE -> withImage(0);
@@ -322,7 +340,28 @@ public final class RenderPerfApp {
 
         Operation operation(Access access) {
             return switch (this) {
-                case EMPTY_REDRAW, DENSE_REDRAW, LINK_REDRAW, OSC8_REDRAW, KITTY_ABOVE, KITTY_MIDDLE -> access::redraw;
+                case EMPTY_REDRAW, DENSE_REDRAW, LINK_REDRAW, OSC8_REDRAW, KITTY_ABOVE, KITTY_MIDDLE, KITTY_GRID -> access::redraw;
+                case WRITE_ONLY -> {
+                    var bytes = textUpdate();
+                    yield () -> access.write(bytes);
+                }
+                case SELECTION_TEXT -> {
+                    var view = access.view();
+                    var requests = view.getInputMethodRequests();
+                    if (!view.selectAll() || requests.getSelectedText().isEmpty()) {
+                        throw new IllegalStateException("Expected a non-empty selection");
+                    }
+                    yield requests::getSelectedText;
+                }
+                case RESIZE -> {
+                    var view = access.view();
+                    var width = view.getWidth();
+                    var height = view.getHeight();
+                    yield () -> {
+                        view.resize(width / 2, height);
+                        view.resize(width, height);
+                    };
+                }
                 case LINK_REFRESH -> updateOperation(access, linkRefresh());
                 case TEXT_UPDATE -> updateOperation(access, textUpdate());
                 case RGB_RETRANSMIT -> updateOperation(access, kittyTransmission(false, 24, rgb(), 0));
