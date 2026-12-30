@@ -1,0 +1,60 @@
+name: Compare render performance
+on:
+  push:
+    branches: [update-ghostty]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: text
+            scenarios: WRITE_ONLY TEXT_UPDATE DENSE_REDRAW EMPTY_REDRAW RESIZE
+          - group: images
+            scenarios: KITTY_GRID KITTY_ABOVE KITTY_MIDDLE RGB_RETRANSMIT RGBA_RETRANSMIT PNG_RETRANSMIT
+          - group: links
+            scenarios: SELECTION_TEXT LINK_REDRAW LINK_REFRESH OSC8_REDRAW
+    name: Compare ${{ matrix.group }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          submodules: recursive
+          path: after
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: d7db1063453c4d608320c85ab747f6aa0587c50c
+          submodules: recursive
+          path: before
+      - name: Build both versions with the same benchmark
+        run: |
+          lscpu
+          harness=ghosttyfx-perf-app/src/main/java/io/github/vlaaad/ghosttyfx/perfapp/RenderPerfApp.java
+          cp after/$harness before/$harness
+          for version in after before; do
+            (cd "$version"; git rev-parse HEAD; git -C ghostty rev-parse HEAD
+             ./.cmd mvn -B -ntp -pl ghosttyfx-perf-app -am compile)
+          done
+      - name: Compare in both orders
+        run: |
+          for scenario in ${{ matrix.scenarios }}; do
+            for version in before after after before; do
+              (cd "$version"
+               ./.cmd mvn -B -ntp -q -pl ghosttyfx-perf-app -am -Prender-perf-app compile \
+                 -Dprism.order=sw -Dghosttyfx.renderPerf.version="$version" \
+                 -Dghosttyfx.renderPerf.scenario="$scenario" \
+                 -Dghosttyfx.renderPerf.warmupCount=150 -Dghosttyfx.renderPerf.sampleCount=400 \
+                 -Dghosttyfx.renderPerf.batchSize=4 -Dghosttyfx.renderPerf.settleMillis=400 \
+                 -Dghosttyfx.renderPerf.outputDir="$GITHUB_WORKSPACE/results/$version")
+            done
+          done
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: render-${{ matrix.group }}
+          path: results/
+          if-no-files-found: error
+          retention-days: 7
