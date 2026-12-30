@@ -316,6 +316,21 @@ final class TerminalViewTest {
     }
 
     @Test
+    void rendersInverseAndInvisibleCellsAndResetsTheirStyles() throws Exception {
+        var output = "\u001B[?25l\u001B[38;2;255;0;0;48;2;0;0;255m"
+                + "\u001B[7m \u001B[27;8m█\u001B[28m█";
+        try (var view = createView(output)) {
+            awaitTerminalClosed(view);
+            runOnFxThread(() -> {
+                assertColor(Color.RED, cellColor(view, 0, 0));
+                assertColor(Color.BLUE, cellColor(view, 1, 0));
+                assertColor(Color.RED, cellColor(view, 2, 0));
+                return null;
+            });
+        }
+    }
+
+    @Test
     void rendersDirectRgbRgbaAndPngImages() throws Exception {
         // Use 2x2 fixtures: JavaFX software filtering clips stretched one-pixel sources.
         var output = "\u001B[?25l"
@@ -1451,6 +1466,20 @@ final class TerminalViewTest {
                 assertSame(Cursor.HAND, view.getCursor());
                 clickCell(view, 5, 0);
                 assertEquals(1, clicks.get());
+                return null;
+            });
+        }
+    }
+
+    @Test
+    void selectedTextUnwrapsSoftBreaksAndPreservesHardBreaks() throws Exception {
+        var line = "a".repeat(79) + "XY";
+        try (var view = createView(line + "\r\nend")) {
+            awaitTerminalClosed(view);
+            runOnFxThread(() -> {
+                assertEquals("", view.getInputMethodRequests().getSelectedText());
+                view.selectAll();
+                assertEquals(line + "\nend", view.getInputMethodRequests().getSelectedText());
                 return null;
             });
         }

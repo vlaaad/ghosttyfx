@@ -1917,36 +1917,45 @@ final class TerminalSession implements AutoCloseable {
             requireGhosttySuccess(ghostty_vt_h.ghostty_key_event_set_unshifted_codepoint(keyEvent, output.unshiftedCodepoint()), "ghostty_key_event_set_unshifted_codepoint");
             requireGhosttySuccess(ghostty_vt_h.ghostty_key_event_set_composing(keyEvent, output.composing()), "ghostty_key_event_set_composing");
 
-            requireGhosttySuccess(ghostty_vt_h.ghostty_key_event_set_utf8(keyEvent, utf8String(arena, output.utf8())), "ghostty_key_event_set_utf8");
+            var text = utf8String(arena, output.utf8());
+            requireGhosttySuccess(ghostty_vt_h.ghostty_key_event_set_utf8(keyEvent, text), "ghostty_key_event_set_utf8");
+            try {
+                var written = arena.allocate(ValueLayout.JAVA_LONG);
+                var buffer = arena.allocate(KEY_BUFFER_SIZE);
+                var result = ghostty_vt_h.ghostty_key_encoder_encode(
+                        keyEncoder,
+                        keyEvent,
+                        buffer,
+                        buffer.byteSize(),
+                        written);
+                if (result == ghostty_vt_h.GHOSTTY_OUT_OF_SPACE()) {
+                    var required = written.get(ValueLayout.JAVA_LONG, 0);
+                    buffer = arena.allocate(required);
+                    requireGhosttySuccess(
+                            ghostty_vt_h.ghostty_key_encoder_encode(
+                                    keyEncoder,
+                                    keyEvent,
+                                    buffer,
+                                    buffer.byteSize(),
+                                    written),
+                            "ghostty_key_encoder_encode");
+                } else {
+                    requireGhosttySuccess(result, "ghostty_key_encoder_encode");
+                }
 
-            var written = arena.allocate(ValueLayout.JAVA_LONG);
-            var buffer = arena.allocate(KEY_BUFFER_SIZE);
-            var result = ghostty_vt_h.ghostty_key_encoder_encode(
-                    keyEncoder,
-                    keyEvent,
-                    buffer,
-                    buffer.byteSize(),
-                    written);
-            if (result == ghostty_vt_h.GHOSTTY_OUT_OF_SPACE()) {
-                var required = written.get(ValueLayout.JAVA_LONG, 0);
-                buffer = arena.allocate(required);
-                requireGhosttySuccess(
-                        ghostty_vt_h.ghostty_key_encoder_encode(
-                                keyEncoder,
-                                keyEvent,
-                                buffer,
-                                buffer.byteSize(),
-                                written),
-                        "ghostty_key_encoder_encode");
-            } else {
-                requireGhosttySuccess(result, "ghostty_key_encoder_encode");
+                var length = Math.toIntExact(written.get(ValueLayout.JAVA_LONG, 0));
+                if (length == 0) {
+                    return new byte[0];
+                }
+                return buffer.asSlice(0, length).toArray(ValueLayout.JAVA_BYTE);
+            } finally {
+                // The reusable event borrows the text until it is replaced.
+                if (!output.utf8().isEmpty()) {
+                    GhosttyString.ptr(text, MemorySegment.NULL);
+                    GhosttyString.len(text, 0);
+                    requireGhosttySuccess(ghostty_vt_h.ghostty_key_event_set_utf8(keyEvent, text), "ghostty_key_event_set_utf8");
+                }
             }
-
-            var length = Math.toIntExact(written.get(ValueLayout.JAVA_LONG, 0));
-            if (length == 0) {
-                return new byte[0];
-            }
-            return buffer.asSlice(0, length).toArray(ValueLayout.JAVA_BYTE);
         }
     }
 
