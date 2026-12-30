@@ -177,6 +177,8 @@ Supported shells are Bash, Cmd, Fish, PowerShell, and Zsh.
 ### Kitty graphics
 
 GhosttyFX supports Kitty graphics protocol images in RGB, RGBA, and PNG formats.
+Fixed, relative, and virtual placements are supported, including images positioned
+with Unicode placeholders in tmux.
 
 ## The View
 

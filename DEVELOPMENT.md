@@ -40,7 +40,7 @@ Run `./.cmd test`, or `./.cmd mvn clean test` for the equivalent Maven command.
 The checked-in [dotcmd](https://github.com/dotcmdhq/dotcmd) launcher downloads
 its pinned runtime and the toolchain on first use. No Java, Maven, Zig, or
 jextract installation is needed. Tool versions and SHA-256 hashes live in
-[.cmd.lua](.cmd.lua): Liberica JDK 25.0.2+12, Maven 3.9.16, Zig 0.16.0, and
+[.cmd.lua](.cmd.lua): Liberica JDK 25.0.2+12, Maven 3.9.16, Zig 0.17.1, and
 jextract 25+2-4. Maven arguments are forwarded unchanged.
 
 Native generation runs `git submodule sync --recursive` and

@@ -2,31 +2,31 @@ local architectures = { x64 = "x86_64", arm64 = "aarch64" }
 local platform_id = host.os .. "-" .. architectures[host.arch]
 local platforms = {
     linux = {
-        library = "lib/libghostty-vt.so.0.1.0", suffix = ".so", jdk_suffix = ".tar.gz", zig_suffix = ".tar.xz",
+        library = "lib/libghostty-vt.so.1.1.1", suffix = ".so", jdk_suffix = ".tar.gz", zig_suffix = ".tar.xz",
         x64 = {
             target = "x86_64-linux-gnu",
-            zig_sha = "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00",
+            zig_sha = "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a",
             jextract = { arch = "linux-x64", sha = "d0cc481abc1adb16fb9514e1c5e0bfc08d38c29228bece667fb5054ceaffaa42" },
             jdk_sha = "8dc3f4451b0affe00a6d4da0aa2331240bf7d142a353ff529673501f8bd09c4a"
         },
         arm64 = {
             target = "aarch64-linux-gnu",
-            zig_sha = "ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17",
+            zig_sha = "a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795",
             jextract = { arch = "linux-aarch64", sha = "0e25e6f6efa042f8758eaec65a873887fd2247fcf2e3e22dcfd7e4179fc8b0ae" },
             jdk_sha = "9bc4b2eb7be2b7d1e481bf83c6c86db5375b5e56925b083d3d4ef210dcf6e0b8"
         },
     },
     macos = {
-        library = "lib/libghostty-vt.0.1.0.dylib", suffix = ".dylib", jdk_suffix = ".tar.gz", zig_suffix = ".tar.xz",
+        library = "lib/libghostty-vt.1.1.1.dylib", suffix = ".dylib", jdk_suffix = ".tar.gz", zig_suffix = ".tar.xz",
         x64 = {
             target = "x86_64-macos",
-            zig_sha = "0387557ed1877bc6a2e1802c8391953baddba76081876301c522f52977b52ba7",
+            zig_sha = "9af07b20319fbd0c92ee46ad23e81d6a782b1aaea2cfb8dcbff35f1d2c7ddbb7",
             jextract = { arch = "macos-x64", sha = "6ae7a46e7e7b56f077ab72623c0a894a8d525d5b698c90785b97c241f95a99b1" },
             jdk_sha = "461e34d4caac11f73aeceb7cd82b2818dae865727580651526b24cb14a1f0d85"
         },
         arm64 = {
             target = "aarch64-macos",
-            zig_sha = "b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489",
+            zig_sha = "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d",
             jextract = { arch = "macos-aarch64", sha = "3dd1dd1bde059d271739e2cc2290c64f93f85488c86c01e566c0e374eece798f" },
             jdk_sha = "0795aa8b3631839a8ab41a94cb94ea56727fa62e2749919553d8965ab3d21b6f"
         },
@@ -35,7 +35,7 @@ local platforms = {
         library = "bin/ghostty-vt.dll", suffix = ".dll", jdk_suffix = ".zip", zig_suffix = ".zip",
         x64 = {
             target = "x86_64-windows-msvc",
-            zig_sha = "68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e",
+            zig_sha = "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e",
             jextract = { arch = "windows-x64", sha = "b03533eb6b249a154752b7c7bf93cdb8c147cf2f9699422e615e84b7fb652872" },
             jdk_sha = "704e5d6ff0b6de67461d12403a9864d211fa9c64187efa185dfa70dfbb130f33"
         },
@@ -111,7 +111,7 @@ local function generate_platform(id, artifact_id, build_dir)
         .. "\nghostty.source=" .. sha256 { bytes = source } .. "\nghosttyfx.recipe=" .. sha256 { path = ".cmd.lua" }
         .. "\nghostty.optimize=ReleaseFast\nghostty.vtFeatures=-snapshot,-color,-glyph-protocol"
         .. "\njextract.package=io.github.vlaaad.ghostty.bindings\njextract.headerClass=ghostty_vt_h"
-        .. "\njextract.version=jextract-25\nzig.version=zig-" .. architecture .. "-" .. os_name .. "-0.16.0\nzig.target=" .. platform.target .. "\n"
+        .. "\njextract.version=jextract-25\nzig.version=zig-" .. architecture .. "-" .. os_name .. "-0.17.1\nzig.target=" .. platform.target .. "\n"
     local function valid_bundle(directory)
         return fs.read(directory .. "/resources/metadata.properties") == metadata
             and fs.stat(directory .. "/src/io/github/vlaaad/ghostty/bindings/ghostty_vt_h.java")
@@ -125,11 +125,11 @@ local function generate_platform(id, artifact_id, build_dir)
     if not valid_bundle(bundle) then
         assert(id == platform_id, "Missing compatible release bundle for " .. id .. "; generate it on its native host.")
         local environment = host.os == "windows" and windows_environment() or {}
-        local zig = tool("https://ziglang.org/download/0.16.0/zig-" .. architectures[host.arch] .. "-" .. host.os .. "-0.16.0" .. os_platform.zig_suffix, platform.zig_sha)
+        local zig = tool("https://ziglang.org/download/0.17.1/zig-" .. architectures[host.arch] .. "-" .. host.os .. "-0.17.1" .. os_platform.zig_suffix, platform.zig_sha)
         local jextract = tool("https://download.java.net/java/early_access/jextract/25/2/"
             .. "openjdk-25-jextract+2-4_" .. platform.jextract.arch .. "_bin.tar.gz", platform.jextract.sha)
         environment.ZIG_LOCAL_CACHE_DIR = build_root .. "/zig-cache"
-        environment.ZIG_GLOBAL_CACHE_DIR = host.cache_dir .. "/ghosttyfx/zig-0.16.0"
+        environment.ZIG_GLOBAL_CACHE_DIR = host.cache_dir .. "/ghosttyfx/zig-0.17.1"
         environment.PATH = zig .. host.path_sep .. (environment.PATH or os.getenv("PATH") or "")
         exec { zig .. "/zig" .. host.exe_suffix, "build", "-Dtarget=" .. platform.target,
             "-Doptimize=ReleaseFast", "-Dapp-runtime=none", "-Demit-lib-vt=true",

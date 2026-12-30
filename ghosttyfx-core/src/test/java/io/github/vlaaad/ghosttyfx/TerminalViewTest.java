@@ -844,6 +844,34 @@ final class TerminalViewTest {
     }
 
     @Test
+    void rendersVirtualKittyPlacementAndFollowsItsPlaceholder() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = new TerminalView((_, _) -> terminal)) {
+            var placeholder = "\u001B[38;5;3m" + Character.toString(0x10EEEE) + "\u0305\u0305\u001B[39m";
+            terminal.emit("\u001B[?25l\u001B_Ga=T,U=1,f=24,i=3,s=2,v=2,c=1,r=1,q=2;/wAA/wAA/wAA/wAA\u001B\\"
+                    + "\u001B[1;1H" + placeholder);
+            awaitCellColor(view, 0, 0, Color.RED);
+
+            terminal.emit("\r\u001B[2K\u001B[1;3H" + placeholder);
+            awaitCellColor(view, 2, 0, Color.RED);
+            awaitCellColor(view, 0, 0, Color.BLACK);
+        }
+    }
+
+    @Test
+    void acceptsKittyImagesImmediatelyAfterResetAndAlternateScreenSwitch() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = new TerminalView((_, _) -> terminal)) {
+            terminal.emit("\u001Bc\u001B[?25l\u001B_Ga=T,f=24,i=1,s=2,v=2,c=1,r=1,C=1,q=2;/wAA/wAA/wAA/wAA\u001B\\");
+            awaitCellColor(view, 0, 0, Color.RED);
+            terminal.emit("\u001B[?1049h\u001B[1;1H\u001B_Ga=T,f=24,i=1,s=2,v=2,c=1,r=1,C=1,q=2;AAD/AAD/AAD/AAD/\u001B\\");
+            awaitCellColor(view, 0, 0, Color.BLUE);
+            terminal.emit("\u001B[?1049l");
+            awaitCellColor(view, 0, 0, Color.RED);
+        }
+    }
+
+    @Test
     void clearsPlacementsAndRefreshesCachedImageOnSameIdRetransmission() throws Exception {
         var terminal = new ControlledTerminal();
         try (var view = new TerminalView((_, _) -> terminal)) {

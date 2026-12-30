@@ -26,7 +26,6 @@ import io.github.vlaaad.ghostty.bindings.GhosttyDeviceAttributesPrimary;
 import io.github.vlaaad.ghostty.bindings.GhosttyDeviceAttributesSecondary;
 import io.github.vlaaad.ghostty.bindings.GhosttyDeviceAttributesTertiary;
 import io.github.vlaaad.ghostty.bindings.GhosttyGridRef;
-import io.github.vlaaad.ghostty.bindings.GhosttyKittyGraphicsPlacementRenderInfo;
 import io.github.vlaaad.ghostty.bindings.GhosttyMouseEncoderSize;
 import io.github.vlaaad.ghostty.bindings.GhosttyMousePosition;
 import io.github.vlaaad.ghostty.bindings.GhosttyPoint;
@@ -57,7 +56,6 @@ import io.github.vlaaad.ghostty.bindings.GhosttyTerminalRenderHoldFn;
 import io.github.vlaaad.ghostty.bindings.GhosttyTerminalScrollViewport;
 import io.github.vlaaad.ghostty.bindings.GhosttyTerminalScrollViewportValue;
 import io.github.vlaaad.ghostty.bindings.GhosttyTerminalScrollbar;
-import io.github.vlaaad.ghostty.bindings.GhosttyTerminalSelectionFormatOptions;
 import io.github.vlaaad.ghostty.bindings.GhosttyTerminalSemanticPrompt;
 import io.github.vlaaad.ghostty.bindings.GhosttyTerminalSemanticPromptFn;
 import io.github.vlaaad.ghostty.bindings.GhosttyTerminalSizeFn;
@@ -117,12 +115,11 @@ final class TerminalSession implements AutoCloseable {
     private static final long KITTY_IMAGE_STORAGE_LIMIT = 128L * 1024 * 1024;
     private static final long KITTY_APC_MAX_BYTES = 65L * 1024 * 1024;
     private static final double BLOCK_CURSOR_ALPHA = 0.5;
-    private static final int KITTY_BELOW_BACKGROUND_Z = Integer.MIN_VALUE / 2;
     private static final byte[] XTVERSION_BYTES = "ghosttyfx".getBytes(StandardCharsets.UTF_8);
-    private static final Comparator<KittyPlacement> KITTY_PLACEMENT_ORDER = (left, right) -> {
-        var z = Integer.compare(left.z(), right.z());
-        return z != 0 ? z : Integer.compareUnsigned(left.imageId(), right.imageId());
-    };
+    private static final Comparator<KittyPlacement> KITTY_PLACEMENT_ORDER = Comparator
+            .comparingInt(KittyPlacement::layer)
+            .thenComparingInt(KittyPlacement::z)
+            .thenComparing(KittyPlacement::imageId, Integer::compareUnsigned);
     private static final long SELECTION_REPEAT_INTERVAL_NS = 500_000_000L;
     private static final Allocator RENDER_STATE_ALLOCATOR = new Allocator() {
         @Override
@@ -142,10 +139,10 @@ final class TerminalSession implements AutoCloseable {
             return ghostty_vt_h.ghostty_render_state_row_cells_new(allocator, out);
         }
     };
-    private static final Allocator KITTY_PLACEMENT_ITERATOR_ALLOCATOR = new Allocator() {
+    private static final Allocator IMAGE_ITERATOR_ALLOCATOR = new Allocator() {
         @Override
         public int allocate(MemorySegment allocator, MemorySegment out) {
-            return ghostty_vt_h.ghostty_kitty_graphics_placement_iterator_new(allocator, out);
+            return ghostty_vt_h.ghostty_render_state_image_iterator_new(allocator, out);
         }
     };
     private static final Allocator KEY_ENCODER_ALLOCATOR = new Allocator() {
@@ -189,7 +186,7 @@ final class TerminalSession implements AutoCloseable {
     private final MemorySegment rowCells;
     private final MemorySegment linkRowIterator;
     private final MemorySegment linkRowCells;
-    private final MemorySegment kittyPlacementIterator;
+    private final MemorySegment imageIterator;
     private final MemorySegment keyEncoder;
     private final MemorySegment keyEvent;
     private final MemorySegment mouseEncoder;
@@ -197,7 +194,7 @@ final class TerminalSession implements AutoCloseable {
     private final MemorySegment selectionGesture;
     private final MemorySegment xtversionString;
     private final ArrayList<Color> builtInPalette = new ArrayList<>(PALETTE_SIZE);
-    private final Map<Long, CachedKittyImage> kittyImageCache = new HashMap<>();
+    private Map<Long, Image> kittyImageCache = Map.of();
     private final Consumer<byte[]> terminalInput;
     private final Consumer<String> titleChanged;
     private final Consumer<String> pwdChanged;
@@ -209,7 +206,8 @@ final class TerminalSession implements AutoCloseable {
     private Size size;
     private int physicalCellWidthPx;
     private int physicalCellHeightPx;
-    private long kittyStorageGeneration;
+    private long placementGeneration;
+    private List<KittyPlacement> placements;
     private CachedLinks cachedLinks;
     private Progress currentProgress;
     private boolean renderHeld;
@@ -282,13 +280,13 @@ final class TerminalSession implements AutoCloseable {
             // A fractional Canvas remainder plus a fractional scroll can reveal two extra rows.
             GhosttyRenderStateOverscan.below(overscan, (short) 2);
             requireGhosttySuccess(
-                    ghostty_vt_h.ghostty_render_state_set(renderState, ghostty_vt_h.GHOSTTY_RENDER_STATE_OPTION_OVERSCAN(), overscan),
+                    ghostty_vt_h.ghostty_render_state_set(renderState, ghostty_vt_h.GHOSTTY_RENDER_STATE_OPT_OVERSCAN(), overscan),
                     "ghostty_render_state_set(overscan)");
             rowIterator = newAddress(arena, "ghostty_render_state_row_iterator_new", RENDER_STATE_ROW_ITERATOR_ALLOCATOR);
             rowCells = newAddress(arena, "ghostty_render_state_row_cells_new", RENDER_STATE_ROW_CELLS_ALLOCATOR);
             linkRowIterator = newAddress(arena, "ghostty_render_state_row_iterator_new", RENDER_STATE_ROW_ITERATOR_ALLOCATOR);
             linkRowCells = newAddress(arena, "ghostty_render_state_row_cells_new", RENDER_STATE_ROW_CELLS_ALLOCATOR);
-            kittyPlacementIterator = newAddress(arena, "ghostty_kitty_graphics_placement_iterator_new", KITTY_PLACEMENT_ITERATOR_ALLOCATOR);
+            imageIterator = newAddress(arena, "ghostty_render_state_image_iterator_new", IMAGE_ITERATOR_ALLOCATOR);
             keyEncoder = newAddress(arena, "ghostty_key_encoder_new", KEY_ENCODER_ALLOCATOR);
             keyEvent = newAddress(arena, "ghostty_key_event_new", KEY_EVENT_ALLOCATOR);
             mouseEncoder = newAddress(arena, "ghostty_mouse_encoder_new", MOUSE_ENCODER_ALLOCATOR);
@@ -478,7 +476,7 @@ final class TerminalSession implements AutoCloseable {
     private void setDefaultCursorStyle() {
         try (var arena = Arena.ofConfined()) {
             var style = arena.allocate(ValueLayout.JAVA_INT);
-            style.set(ValueLayout.JAVA_INT, 0, ghostty_vt_h.GHOSTTY_TERMINAL_CURSOR_STYLE_BLOCK());
+            style.set(ValueLayout.JAVA_INT, 0, ghostty_vt_h.GHOSTTY_CURSOR_STYLE_BLOCK());
             requireGhosttySuccess(
                     ghostty_vt_h.ghostty_terminal_set(
                             terminal,
@@ -527,19 +525,6 @@ final class TerminalSession implements AutoCloseable {
                         ghostty_vt_h.GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES_KITTY(),
                         apcLimit),
                 "ghostty_terminal_set(apc_max_bytes_kitty)");
-    }
-
-    private void restoreKittyImageStorageLimit() {
-        try (var arena = Arena.ofConfined()) {
-            var storageLimit = arena.allocate(ValueLayout.JAVA_LONG);
-            storageLimit.set(ValueLayout.JAVA_LONG, 0, KITTY_IMAGE_STORAGE_LIMIT);
-            requireGhosttySuccess(
-                    ghostty_vt_h.ghostty_terminal_set(
-                            terminal,
-                            ghostty_vt_h.GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT(),
-                            storageLimit),
-                    "ghostty_terminal_set(kitty_image_storage_limit)");
-        }
     }
 
     private void writePty(MemorySegment terminal, MemorySegment userdata, MemorySegment data, long length) {
@@ -720,11 +705,12 @@ final class TerminalSession implements AutoCloseable {
             ghostty_vt_h.ghostty_render_state_row_iterator_free(linkRowIterator);
             ghostty_vt_h.ghostty_render_state_row_cells_free(rowCells);
             ghostty_vt_h.ghostty_render_state_row_iterator_free(rowIterator);
-            ghostty_vt_h.ghostty_kitty_graphics_placement_iterator_free(kittyPlacementIterator);
+            ghostty_vt_h.ghostty_render_state_image_iterator_free(imageIterator);
             ghostty_vt_h.ghostty_render_state_free(renderState);
             ghostty_vt_h.ghostty_search_free(search);
             ghostty_vt_h.ghostty_terminal_free(terminal);
-            kittyImageCache.clear();
+            kittyImageCache = Map.of();
+            placements = List.of();
         }
     }
 
@@ -775,7 +761,6 @@ final class TerminalSession implements AutoCloseable {
                 clearLinkCache();
             }
         }
-        restoreKittyImageStorageLimit();
         updateRenderState();
     }
 
@@ -805,9 +790,9 @@ final class TerminalSession implements AutoCloseable {
 
         try (var arena = Arena.ofConfined()) {
             var behavior = GhosttyTerminalScrollViewport.allocate(arena);
-            GhosttyTerminalScrollViewport.tag(behavior, ghostty_vt_h.GHOSTTY_SCROLL_VIEWPORT_DELTA());
+            GhosttyTerminalScrollViewport.tag(behavior, ghostty_vt_h.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA());
             GhosttyTerminalScrollViewportValue.delta(GhosttyTerminalScrollViewport.value(behavior), deltaRows);
-            ghostty_vt_h.ghostty_terminal_scroll_viewport(terminal, behavior);
+            requireGhosttySuccess(ghostty_vt_h.ghostty_terminal_scroll_viewport(terminal, behavior), "ghostty_terminal_scroll_viewport");
         }
         updateRenderState();
     }
@@ -816,9 +801,9 @@ final class TerminalSession implements AutoCloseable {
         scrollOffsetRows = 0;
         try (var arena = Arena.ofConfined()) {
             var behavior = GhosttyTerminalScrollViewport.allocate(arena);
-            GhosttyTerminalScrollViewport.tag(behavior, ghostty_vt_h.GHOSTTY_SCROLL_VIEWPORT_ROW());
+            GhosttyTerminalScrollViewport.tag(behavior, ghostty_vt_h.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW());
             GhosttyTerminalScrollViewportValue.row(GhosttyTerminalScrollViewport.value(behavior), row);
-            ghostty_vt_h.ghostty_terminal_scroll_viewport(terminal, behavior);
+            requireGhosttySuccess(ghostty_vt_h.ghostty_terminal_scroll_viewport(terminal, behavior), "ghostty_terminal_scroll_viewport");
         }
         updateRenderState();
     }
@@ -827,8 +812,8 @@ final class TerminalSession implements AutoCloseable {
         scrollOffsetRows = 0;
         try (var arena = Arena.ofConfined()) {
             var behavior = GhosttyTerminalScrollViewport.allocate(arena);
-            GhosttyTerminalScrollViewport.tag(behavior, ghostty_vt_h.GHOSTTY_SCROLL_VIEWPORT_BOTTOM());
-            ghostty_vt_h.ghostty_terminal_scroll_viewport(terminal, behavior);
+            GhosttyTerminalScrollViewport.tag(behavior, ghostty_vt_h.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM());
+            requireGhosttySuccess(ghostty_vt_h.ghostty_terminal_scroll_viewport(terminal, behavior), "ghostty_terminal_scroll_viewport");
         }
         updateRenderState();
     }
@@ -869,9 +854,9 @@ final class TerminalSession implements AutoCloseable {
             scrollOffsetRows = target - row;
             if (row != offset) {
                 var behavior = GhosttyTerminalScrollViewport.allocate(arena);
-                GhosttyTerminalScrollViewport.tag(behavior, ghostty_vt_h.GHOSTTY_SCROLL_VIEWPORT_ROW());
+                GhosttyTerminalScrollViewport.tag(behavior, ghostty_vt_h.GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW());
                 GhosttyTerminalScrollViewportValue.row(GhosttyTerminalScrollViewport.value(behavior), row);
-                ghostty_vt_h.ghostty_terminal_scroll_viewport(terminal, behavior);
+                requireGhosttySuccess(ghostty_vt_h.ghostty_terminal_scroll_viewport(terminal, behavior), "ghostty_terminal_scroll_viewport");
             }
         }
         updateRenderState();
@@ -1094,7 +1079,6 @@ final class TerminalSession implements AutoCloseable {
     boolean selectAll() {
         try (var arena = Arena.ofConfined()) {
             var selection = GhosttySelection.allocate(arena);
-            GhosttySelection.size(selection, GhosttySelection.sizeof());
             var result = ghostty_vt_h.ghostty_terminal_select_all(terminal, selection);
             if (result == ghostty_vt_h.GHOSTTY_NO_VALUE()) {
                 setActiveSelection(MemorySegment.NULL);
@@ -1138,36 +1122,42 @@ final class TerminalSession implements AutoCloseable {
 
     String selectedText() {
         try (var arena = Arena.ofConfined()) {
-            var options = GhosttyTerminalSelectionFormatOptions.allocate(arena);
-            GhosttyTerminalSelectionFormatOptions.size(options, GhosttyTerminalSelectionFormatOptions.sizeof());
-            GhosttyTerminalSelectionFormatOptions.emit(options, ghostty_vt_h.GHOSTTY_FORMATTER_FORMAT_PLAIN());
-            GhosttyTerminalSelectionFormatOptions.unwrap(options, true);
-            GhosttyTerminalSelectionFormatOptions.trim(options, true);
-            GhosttyTerminalSelectionFormatOptions.selection(options, MemorySegment.NULL);
-
-            var outputPointer = arena.allocate(ValueLayout.ADDRESS);
-            var outputLength = arena.allocate(ValueLayout.JAVA_LONG);
-            var result = ghostty_vt_h.ghostty_terminal_selection_format_alloc(
-                    terminal,
-                    MemorySegment.NULL,
-                    options,
-                    outputPointer,
-                    outputLength);
-            if (result == ghostty_vt_h.GHOSTTY_NO_VALUE()) {
+            var selection = activeSelection(arena);
+            if (selection.equals(MemorySegment.NULL)) {
                 return "";
             }
 
-            requireGhosttySuccess(result, "ghostty_terminal_selection_format_alloc");
-            var length = outputLength.get(ValueLayout.JAVA_LONG, 0);
-            if (length == 0) {
-                return "";
-            }
-
-            var output = outputPointer.get(ValueLayout.ADDRESS, 0);
+            var pointer = arena.allocate(ValueLayout.ADDRESS);
+            requireGhosttySuccess(
+                    ghostty_vt_h.ghostty_formatter_terminal_new(MemorySegment.NULL, pointer, terminal),
+                    "ghostty_formatter_terminal_new");
+            var formatter = pointer.get(ValueLayout.ADDRESS, 0);
             try {
-                return new String(output.reinterpret(length).toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8);
+                var unwrap = arena.allocate(ValueLayout.JAVA_BOOLEAN);
+                unwrap.set(ValueLayout.JAVA_BOOLEAN, 0, true);
+                requireGhosttySuccess(
+                        ghostty_vt_h.ghostty_formatter_set(formatter, ghostty_vt_h.GHOSTTY_FORMATTER_OPT_UNWRAP(), unwrap),
+                        "ghostty_formatter_set(unwrap)");
+                requireGhosttySuccess(
+                        ghostty_vt_h.ghostty_formatter_set(formatter, ghostty_vt_h.GHOSTTY_FORMATTER_OPT_SELECTION(), selection),
+                        "ghostty_formatter_set(selection)");
+                var outputPointer = arena.allocate(ValueLayout.ADDRESS);
+                var outputLength = arena.allocate(ValueLayout.JAVA_LONG);
+                requireGhosttySuccess(
+                        ghostty_vt_h.ghostty_formatter_format_alloc(formatter, MemorySegment.NULL, outputPointer, outputLength),
+                        "ghostty_formatter_format_alloc");
+                var length = outputLength.get(ValueLayout.JAVA_LONG, 0);
+                if (length == 0) {
+                    return "";
+                }
+                var output = outputPointer.get(ValueLayout.ADDRESS, 0);
+                try {
+                    return new String(output.reinterpret(length).toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8);
+                } finally {
+                    ghostty_vt_h.ghostty_free(MemorySegment.NULL, output, length);
+                }
             } finally {
-                ghostty_vt_h.ghostty_free(MemorySegment.NULL, output, length);
+                ghostty_vt_h.ghostty_formatter_free(formatter);
             }
         }
     }
@@ -1341,12 +1331,19 @@ final class TerminalSession implements AutoCloseable {
         }
     }
 
+    private static MemorySegment utf8String(Arena arena, String text) {
+        var value = GhosttyString.allocate(arena);
+        if (!text.isEmpty()) {
+            var bytes = text.getBytes(StandardCharsets.UTF_8);
+            GhosttyString.ptr(value, arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes));
+            GhosttyString.len(value, bytes.length);
+        }
+        return value;
+    }
+
     void setSearchNeedle(String query) {
         try (var arena = Arena.ofConfined()) {
-            var bytes = query.getBytes(StandardCharsets.UTF_8);
-            var needle = GhosttyString.allocate(arena);
-            GhosttyString.ptr(needle, bytes.length == 0 ? MemorySegment.NULL : arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes));
-            GhosttyString.len(needle, bytes.length);
+            var needle = utf8String(arena, query);
             requireGhosttySuccess(ghostty_vt_h.ghostty_search_set(search, ghostty_vt_h.GHOSTTY_SEARCH_OPT_NEEDLE(), needle), "ghostty_search_set(needle)");
         }
     }
@@ -1373,13 +1370,11 @@ final class TerminalSession implements AutoCloseable {
             var scrollbar = GhosttyTerminalScrollbar.allocate(arena);
             requireGhosttySuccess(ghostty_vt_h.ghostty_terminal_get(terminal, ghostty_vt_h.GHOSTTY_TERMINAL_DATA_SCROLLBAR(), scrollbar), "ghostty_terminal_get(scrollbar)");
             var previousOffset = GhosttyTerminalScrollbar.offset(scrollbar);
-            var result = ghostty_vt_h.ghostty_search_set(search,
-                    next ? ghostty_vt_h.GHOSTTY_SEARCH_OPT_SELECT_NEXT() : ghostty_vt_h.GHOSTTY_SEARCH_OPT_SELECT_PREV(),
-                    MemorySegment.NULL);
+            var result = next ? ghostty_vt_h.ghostty_search_select_next(search) : ghostty_vt_h.ghostty_search_select_prev(search);
             if (result == ghostty_vt_h.GHOSTTY_NO_VALUE()) {
                 return false;
             }
-            requireGhosttySuccess(result, "ghostty_search_set(select)");
+            requireGhosttySuccess(result, next ? "ghostty_search_select_next" : "ghostty_search_select_prev");
             requireGhosttySuccess(ghostty_vt_h.ghostty_terminal_get(terminal, ghostty_vt_h.GHOSTTY_TERMINAL_DATA_SCROLLBAR(), scrollbar), "ghostty_terminal_get(scrollbar)");
             if (GhosttyTerminalScrollbar.offset(scrollbar) != previousOffset) {
                 scrollOffsetRows = 0;
@@ -1403,7 +1398,6 @@ final class TerminalSession implements AutoCloseable {
             var selectedMatch = Selection.empty();
             if (selected >= 0) {
                 var match = GhosttySelection.allocate(arena);
-                GhosttySelection.size(match, GhosttySelection.sizeof());
                 requireGhosttySuccess(ghostty_vt_h.ghostty_search_get(search, ghostty_vt_h.GHOSTTY_SEARCH_DATA_SELECTED_MATCH(), match), "ghostty_search_get(selected_match)");
                 selectedMatch = searchSelection(match, arena);
             }
@@ -1801,7 +1795,6 @@ final class TerminalSession implements AutoCloseable {
             GhosttyPointValue.coordinate(GhosttyPoint.value(point), coordinate);
 
             var gridRef = GhosttyGridRef.allocate(arena);
-            GhosttyGridRef.size(gridRef, GhosttyGridRef.sizeof());
             if (ghostty_vt_h.ghostty_terminal_grid_ref(terminal, point, gridRef) != GHOSTTY_SUCCESS) {
                 return null;
             }
@@ -1917,22 +1910,14 @@ final class TerminalSession implements AutoCloseable {
     byte[] encode(KeyInput.EncodeOutput output, boolean macOptionAsAlt) {
         refreshKeyEncoder(macOptionAsAlt);
         try (var arena = Arena.ofConfined()) {
-            ghostty_vt_h.ghostty_key_event_set_action(keyEvent, output.action());
-            ghostty_vt_h.ghostty_key_event_set_key(keyEvent, output.ghosttyKey());
-            ghostty_vt_h.ghostty_key_event_set_mods(keyEvent, output.mods());
-            ghostty_vt_h.ghostty_key_event_set_consumed_mods(keyEvent, output.consumedMods());
-            ghostty_vt_h.ghostty_key_event_set_unshifted_codepoint(keyEvent, output.unshiftedCodepoint());
-            ghostty_vt_h.ghostty_key_event_set_composing(keyEvent, output.composing());
+            requireGhosttySuccess(ghostty_vt_h.ghostty_key_event_set_action(keyEvent, output.action()), "ghostty_key_event_set_action");
+            requireGhosttySuccess(ghostty_vt_h.ghostty_key_event_set_key(keyEvent, output.ghosttyKey()), "ghostty_key_event_set_key");
+            requireGhosttySuccess(ghostty_vt_h.ghostty_key_event_set_mods(keyEvent, output.mods()), "ghostty_key_event_set_mods");
+            requireGhosttySuccess(ghostty_vt_h.ghostty_key_event_set_consumed_mods(keyEvent, output.consumedMods()), "ghostty_key_event_set_consumed_mods");
+            requireGhosttySuccess(ghostty_vt_h.ghostty_key_event_set_unshifted_codepoint(keyEvent, output.unshiftedCodepoint()), "ghostty_key_event_set_unshifted_codepoint");
+            requireGhosttySuccess(ghostty_vt_h.ghostty_key_event_set_composing(keyEvent, output.composing()), "ghostty_key_event_set_composing");
 
-            if (output.utf8().isEmpty()) {
-                ghostty_vt_h.ghostty_key_event_set_utf8(keyEvent, MemorySegment.NULL, 0);
-            } else {
-                var utf8 = output.utf8().getBytes(StandardCharsets.UTF_8);
-                ghostty_vt_h.ghostty_key_event_set_utf8(
-                        keyEvent,
-                        arena.allocateFrom(ValueLayout.JAVA_BYTE, utf8),
-                        utf8.length);
-            }
+            requireGhosttySuccess(ghostty_vt_h.ghostty_key_event_set_utf8(keyEvent, utf8String(arena, output.utf8())), "ghostty_key_event_set_utf8");
 
             var written = arena.allocate(ValueLayout.JAVA_LONG);
             var buffer = arena.allocate(KEY_BUFFER_SIZE);
@@ -1996,196 +1981,94 @@ final class TerminalSession implements AutoCloseable {
         }
     }
 
-    private ArrayList<KittyPlacement> kittyPlacements(
-            Arena arena,
-            double canvasWidth,
-            double canvasHeight,
-            TerminalView.FontMetrics metrics) {
-        var placements = new ArrayList<KittyPlacement>();
+    private void updateKittyPlacements(Arena arena) {
+        var generation = arena.allocate(ValueLayout.JAVA_LONG);
+        requireGhosttySuccess(
+                ghostty_vt_h.ghostty_render_state_get(renderState, ghostty_vt_h.GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION(), generation),
+                "ghostty_render_state_get(image_placements_generation)");
+        var current = generation.get(ValueLayout.JAVA_LONG, 0);
+        if (placements != null && current == placementGeneration) {
+            return;
+        }
+
+        var iterator = arena.allocateFrom(ValueLayout.ADDRESS, imageIterator);
+        requireGhosttySuccess(
+                ghostty_vt_h.ghostty_render_state_get(renderState, ghostty_vt_h.GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR(), iterator),
+                "ghostty_render_state_get(image_iterator)");
+        if (!ghostty_vt_h.ghostty_render_state_image_iterator_next(imageIterator)) {
+            placements = List.of();
+            kittyImageCache = Map.of();
+            placementGeneration = current;
+            return;
+        }
+
         var graphicsPointer = arena.allocate(ValueLayout.ADDRESS);
-        if (ghostty_vt_h.ghostty_terminal_get(
-                terminal,
-                ghostty_vt_h.GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS(),
-                graphicsPointer) != GHOSTTY_SUCCESS) {
-            kittyImageCache.clear();
-            kittyStorageGeneration = 0;
-            return placements;
-        }
+        requireGhosttySuccess(
+                ghostty_vt_h.ghostty_terminal_get(terminal, ghostty_vt_h.GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS(), graphicsPointer),
+                "ghostty_terminal_get(kitty_graphics)");
         var graphics = graphicsPointer.get(ValueLayout.ADDRESS, 0);
-        if (graphics.equals(MemorySegment.NULL)) {
-            kittyImageCache.clear();
-            kittyStorageGeneration = 0;
-            return placements;
-        }
+        var query = new ImageQuery(arena, 15);
+        var protocol = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_PROTOCOL());
+        var id = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID());
+        var imageGeneration = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION(), ValueLayout.JAVA_LONG);
+        var layer = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_LAYER());
+        var z = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_Z());
+        var col = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_COL());
+        var row = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_ROW());
+        var offsetX = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_X());
+        var offsetY = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_Y());
+        var width = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_WIDTH());
+        var height = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_HEIGHT());
+        var sourceX = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_X());
+        var sourceY = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_Y());
+        var sourceWidth = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_WIDTH());
+        var sourceHeight = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_HEIGHT());
 
-        var storageGenerationValue = arena.allocate(ValueLayout.JAVA_LONG);
-        if (ghostty_vt_h.ghostty_kitty_graphics_get(
-                graphics,
-                ghostty_vt_h.GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION(),
-                storageGenerationValue) != GHOSTTY_SUCCESS) {
-            return placements;
-        }
-        var storageGeneration = storageGenerationValue.get(ValueLayout.JAVA_LONG, 0);
-
-        var iteratorPointer = arena.allocate(ValueLayout.ADDRESS);
-        iteratorPointer.set(ValueLayout.ADDRESS, 0, kittyPlacementIterator);
-        if (ghostty_vt_h.ghostty_kitty_graphics_get(
-                graphics,
-                ghostty_vt_h.GHOSTTY_KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR(),
-                iteratorPointer) != GHOSTTY_SUCCESS) {
-            return placements;
-        }
-
-        var placementKeys = arena.allocate(MemoryLayout.sequenceLayout(4, ValueLayout.JAVA_INT));
-        placementKeys.setAtIndex(ValueLayout.JAVA_INT, 0, ghostty_vt_h.GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID());
-        placementKeys.setAtIndex(ValueLayout.JAVA_INT, 1, ghostty_vt_h.GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_X_OFFSET());
-        placementKeys.setAtIndex(ValueLayout.JAVA_INT, 2, ghostty_vt_h.GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Y_OFFSET());
-        placementKeys.setAtIndex(ValueLayout.JAVA_INT, 3, ghostty_vt_h.GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z());
-        var imageIdValue = arena.allocate(ValueLayout.JAVA_INT);
-        var xOffsetValue = arena.allocate(ValueLayout.JAVA_INT);
-        var yOffsetValue = arena.allocate(ValueLayout.JAVA_INT);
-        var zValue = arena.allocate(ValueLayout.JAVA_INT);
-        var placementValues = arena.allocate(MemoryLayout.sequenceLayout(4, ValueLayout.ADDRESS));
-        placementValues.setAtIndex(ValueLayout.ADDRESS, 0, imageIdValue);
-        placementValues.setAtIndex(ValueLayout.ADDRESS, 1, xOffsetValue);
-        placementValues.setAtIndex(ValueLayout.ADDRESS, 2, yOffsetValue);
-        placementValues.setAtIndex(ValueLayout.ADDRESS, 3, zValue);
-
-        var imageKeys = arena.allocate(MemoryLayout.sequenceLayout(6, ValueLayout.JAVA_INT));
-        imageKeys.setAtIndex(ValueLayout.JAVA_INT, 0, ghostty_vt_h.GHOSTTY_KITTY_IMAGE_DATA_WIDTH());
-        imageKeys.setAtIndex(ValueLayout.JAVA_INT, 1, ghostty_vt_h.GHOSTTY_KITTY_IMAGE_DATA_HEIGHT());
-        imageKeys.setAtIndex(ValueLayout.JAVA_INT, 2, ghostty_vt_h.GHOSTTY_KITTY_IMAGE_DATA_FORMAT());
-        imageKeys.setAtIndex(ValueLayout.JAVA_INT, 3, ghostty_vt_h.GHOSTTY_KITTY_IMAGE_DATA_DATA_PTR());
-        imageKeys.setAtIndex(ValueLayout.JAVA_INT, 4, ghostty_vt_h.GHOSTTY_KITTY_IMAGE_DATA_DATA_LEN());
-        imageKeys.setAtIndex(ValueLayout.JAVA_INT, 5, ghostty_vt_h.GHOSTTY_KITTY_IMAGE_DATA_GENERATION());
-        var imageWidthValue = arena.allocate(ValueLayout.JAVA_INT);
-        var imageHeightValue = arena.allocate(ValueLayout.JAVA_INT);
-        var imageFormatValue = arena.allocate(ValueLayout.JAVA_INT);
-        var imageDataValue = arena.allocate(ValueLayout.ADDRESS);
-        var imageDataLengthValue = arena.allocate(ValueLayout.JAVA_LONG);
-        var imageGenerationValue = arena.allocate(ValueLayout.JAVA_LONG);
-        var imageValues = arena.allocate(MemoryLayout.sequenceLayout(6, ValueLayout.ADDRESS));
-        imageValues.setAtIndex(ValueLayout.ADDRESS, 0, imageWidthValue);
-        imageValues.setAtIndex(ValueLayout.ADDRESS, 1, imageHeightValue);
-        imageValues.setAtIndex(ValueLayout.ADDRESS, 2, imageFormatValue);
-        imageValues.setAtIndex(ValueLayout.ADDRESS, 3, imageDataValue);
-        imageValues.setAtIndex(ValueLayout.ADDRESS, 4, imageDataLengthValue);
-        imageValues.setAtIndex(ValueLayout.ADDRESS, 5, imageGenerationValue);
-
-        var renderInfo = GhosttyKittyGraphicsPlacementRenderInfo.allocate(arena);
-        while (ghostty_vt_h.ghostty_kitty_graphics_placement_next(kittyPlacementIterator)) {
-            if (ghostty_vt_h.ghostty_kitty_graphics_placement_get_multi(
-                    kittyPlacementIterator,
-                    4,
-                    placementKeys,
-                    placementValues,
-                    MemorySegment.NULL) != GHOSTTY_SUCCESS) {
+        var visible = new HashMap<Long, Image>();
+        var next = new ArrayList<KittyPlacement>();
+        do {
+            requireGhosttySuccess(
+                    ghostty_vt_h.ghostty_render_state_image_get_multi(imageIterator, query.count, query.keys, query.values, MemorySegment.NULL),
+                    "ghostty_render_state_image_get_multi");
+            if (protocol.get(ValueLayout.JAVA_INT, 0) != ghostty_vt_h.GHOSTTY_IMAGE_PROTOCOL_KITTY()) {
                 continue;
             }
-            var imageId = imageIdValue.get(ValueLayout.JAVA_INT, 0);
-            var image = ghostty_vt_h.ghostty_kitty_graphics_image(graphics, imageId);
-            if (image.equals(MemorySegment.NULL)) {
-                continue;
-            }
-
-            GhosttyKittyGraphicsPlacementRenderInfo.size(renderInfo, GhosttyKittyGraphicsPlacementRenderInfo.sizeof());
-            if (ghostty_vt_h.ghostty_kitty_graphics_placement_render_info(
-                    kittyPlacementIterator,
-                    image,
-                    terminal,
-                    renderInfo) != GHOSTTY_SUCCESS) {
-                continue;
-            }
-            if (!GhosttyKittyGraphicsPlacementRenderInfo.viewport_visible(renderInfo)) {
-                // Ghostty c320 resolves offscreen pinned/relative origins here; invalid origins have row 0.
-                // Recheck on native updates: offscreen coordinates aren't guaranteed by the C API.
-                var column = GhosttyKittyGraphicsPlacementRenderInfo.viewport_col(renderInfo);
-                var row = GhosttyKittyGraphicsPlacementRenderInfo.viewport_row(renderInfo);
-                if (row < size.rows() || row >= size.rows() + 2
-                        || column >= size.columns()
-                        || column + Integer.toUnsignedLong(GhosttyKittyGraphicsPlacementRenderInfo.grid_cols(renderInfo)) <= 0) {
-                    continue;
+            var imageId = id.get(ValueLayout.JAVA_INT, 0);
+            var key = imageGeneration.get(ValueLayout.JAVA_LONG, 0);
+            var image = visible.computeIfAbsent(key, generationKey -> {
+                var cached = kittyImageCache.get(generationKey);
+                if (cached != null) {
+                    return cached;
                 }
-            }
-
-            if (ghostty_vt_h.ghostty_kitty_graphics_image_get_multi(
-                    image,
-                    6,
-                    imageKeys,
-                    imageValues,
-                    MemorySegment.NULL) != GHOSTTY_SUCCESS) {
-                continue;
-            }
-            var imageGeneration = imageGenerationValue.get(ValueLayout.JAVA_LONG, 0);
-            var cachedImage = kittyImageCache.get(imageGeneration);
-            if (cachedImage == null) {
-                var copiedImage = copyKittyImage(
-                        imageWidthValue.get(ValueLayout.JAVA_INT, 0),
-                        imageHeightValue.get(ValueLayout.JAVA_INT, 0),
-                        imageFormatValue.get(ValueLayout.JAVA_INT, 0),
-                        imageDataValue.get(ValueLayout.ADDRESS, 0),
-                        imageDataLengthValue.get(ValueLayout.JAVA_LONG, 0));
-                if (copiedImage == null) {
-                    continue;
+                var handle = ghostty_vt_h.ghostty_kitty_graphics_image(graphics, imageId);
+                if (handle.equals(MemorySegment.NULL)) {
+                    return null;
                 }
-                cachedImage = new CachedKittyImage(imageId, copiedImage);
-                kittyImageCache.put(imageGeneration, cachedImage);
-            }
-
-            var sourceX = Integer.toUnsignedLong(GhosttyKittyGraphicsPlacementRenderInfo.source_x(renderInfo));
-            var sourceY = Integer.toUnsignedLong(GhosttyKittyGraphicsPlacementRenderInfo.source_y(renderInfo));
-            var sourceWidth = Integer.toUnsignedLong(GhosttyKittyGraphicsPlacementRenderInfo.source_width(renderInfo));
-            var sourceHeight = Integer.toUnsignedLong(GhosttyKittyGraphicsPlacementRenderInfo.source_height(renderInfo));
-            var destinationWidthPx = Integer.toUnsignedLong(GhosttyKittyGraphicsPlacementRenderInfo.pixel_width(renderInfo));
-            var destinationHeightPx = Integer.toUnsignedLong(GhosttyKittyGraphicsPlacementRenderInfo.pixel_height(renderInfo));
-            if (sourceWidth == 0 || sourceHeight == 0 || destinationWidthPx == 0 || destinationHeightPx == 0) {
-                continue;
-            }
-            var terminalScaleX = physicalCellWidthPx / (double) metrics.cellWidthPx();
-            var terminalScaleY = physicalCellHeightPx / (double) metrics.cellHeightPx();
-            var destinationX = GhosttyKittyGraphicsPlacementRenderInfo.viewport_col(renderInfo) * metrics.cellWidthPx()
-                    + Integer.toUnsignedLong(xOffsetValue.get(ValueLayout.JAVA_INT, 0)) / terminalScaleX;
-            var destinationY = GhosttyKittyGraphicsPlacementRenderInfo.viewport_row(renderInfo) * metrics.cellHeightPx()
-                    + Integer.toUnsignedLong(yOffsetValue.get(ValueLayout.JAVA_INT, 0)) / terminalScaleY
-                    - scrollOffsetRows * metrics.cellHeightPx();
-            var destinationWidth = destinationWidthPx / terminalScaleX;
-            var destinationHeight = destinationHeightPx / terminalScaleY;
-            if (destinationX >= canvasWidth
-                    || destinationY >= canvasHeight
-                    || destinationX + destinationWidth <= 0
-                    || destinationY + destinationHeight <= 0) {
-                continue;
-            }
-            placements.add(new KittyPlacement(
-                    imageId,
-                    zValue.get(ValueLayout.JAVA_INT, 0),
-                    sourceX,
-                    sourceY,
-                    sourceWidth,
-                    sourceHeight,
-                    destinationX,
-                    destinationY,
-                    destinationWidth,
-                    destinationHeight,
-                    cachedImage.image()));
-        }
-
-        if (storageGeneration != kittyStorageGeneration) {
-            kittyImageCache.entrySet().removeIf(entry -> {
-                var image = ghostty_vt_h.ghostty_kitty_graphics_image(graphics, entry.getValue().imageId());
-                if (image.equals(MemorySegment.NULL)
-                        || ghostty_vt_h.ghostty_kitty_graphics_image_get(
-                                image,
-                                ghostty_vt_h.GHOSTTY_KITTY_IMAGE_DATA_GENERATION(),
-                                imageGenerationValue) != GHOSTTY_SUCCESS) {
-                    return true;
+                var pixels = new ImageQuery(arena, 4);
+                var w = pixels.field(ghostty_vt_h.GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH());
+                var h = pixels.field(ghostty_vt_h.GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT());
+                var format = pixels.field(ghostty_vt_h.GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT());
+                var data = pixels.field(ghostty_vt_h.GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS(), GhosttyString.layout());
+                if (ghostty_vt_h.ghostty_kitty_graphics_image_get_multi(handle, pixels.count, pixels.keys, pixels.values, MemorySegment.NULL) != GHOSTTY_SUCCESS) {
+                    return null;
                 }
-                return imageGenerationValue.get(ValueLayout.JAVA_LONG, 0) != entry.getKey();
+                return copyKittyImage(w.get(ValueLayout.JAVA_INT, 0), h.get(ValueLayout.JAVA_INT, 0),
+                        format.get(ValueLayout.JAVA_INT, 0), GhosttyString.ptr(data), GhosttyString.len(data));
             });
-            kittyStorageGeneration = storageGeneration;
-        }
-        placements.sort(KITTY_PLACEMENT_ORDER);
-        return placements;
+            if (image != null) {
+                next.add(new KittyPlacement(imageId, layer.get(ValueLayout.JAVA_INT, 0), z.get(ValueLayout.JAVA_INT, 0),
+                        col.get(ValueLayout.JAVA_INT, 0), row.get(ValueLayout.JAVA_INT, 0),
+                        Integer.toUnsignedLong(offsetX.get(ValueLayout.JAVA_INT, 0)), Integer.toUnsignedLong(offsetY.get(ValueLayout.JAVA_INT, 0)),
+                        Integer.toUnsignedLong(width.get(ValueLayout.JAVA_INT, 0)), Integer.toUnsignedLong(height.get(ValueLayout.JAVA_INT, 0)),
+                        Integer.toUnsignedLong(sourceX.get(ValueLayout.JAVA_INT, 0)), Integer.toUnsignedLong(sourceY.get(ValueLayout.JAVA_INT, 0)),
+                        Integer.toUnsignedLong(sourceWidth.get(ValueLayout.JAVA_INT, 0)), Integer.toUnsignedLong(sourceHeight.get(ValueLayout.JAVA_INT, 0)),
+                        image));
+            }
+        } while (ghostty_vt_h.ghostty_render_state_image_iterator_next(imageIterator));
+        next.sort(KITTY_PLACEMENT_ORDER);
+        placements = next;
+        kittyImageCache = visible;
+        placementGeneration = current;
     }
 
     private static Image copyKittyImage(int widthValue, int heightValue, int format, MemorySegment data, long dataLength) {
@@ -2250,13 +2133,11 @@ final class TerminalSession implements AutoCloseable {
         return image;
     }
 
-    private static void drawKittyPlacements(
-            GraphicsContext graphics,
-            List<KittyPlacement> placements,
-            long minimumZ,
-            long maximumZ) {
+    private void drawKittyPlacements(GraphicsContext graphics, TerminalView.FontMetrics metrics, int layer) {
+        var scaleX = metrics.cellWidthPx() / (double) physicalCellWidthPx;
+        var scaleY = metrics.cellHeightPx() / (double) physicalCellHeightPx;
         for (var placement : placements) {
-            if (placement.z() < minimumZ || placement.z() >= maximumZ) {
+            if (placement.layer() != layer) {
                 continue;
             }
             graphics.drawImage(
@@ -2265,10 +2146,10 @@ final class TerminalSession implements AutoCloseable {
                     placement.sourceY(),
                     placement.sourceWidth(),
                     placement.sourceHeight(),
-                    placement.destinationX(),
-                    placement.destinationY(),
-                    placement.destinationWidth(),
-                    placement.destinationHeight());
+                    placement.column() * (double) metrics.cellWidthPx() + placement.offsetX() * scaleX,
+                    (placement.row() - scrollOffsetRows) * metrics.cellHeightPx() + placement.offsetY() * scaleY,
+                    placement.width() * scaleX,
+                    placement.height() * scaleY);
         }
     }
 
@@ -2306,8 +2187,8 @@ final class TerminalSession implements AutoCloseable {
             graphics.setFill(defaultBackground);
             graphics.fillRect(0, 0, width, height);
 
-            var kittyPlacements = kittyPlacements(arena, width, height, metrics);
-            drawKittyPlacements(graphics, kittyPlacements, Long.MIN_VALUE, KITTY_BELOW_BACKGROUND_Z);
+            updateKittyPlacements(arena);
+            drawKittyPlacements(graphics, metrics, ghostty_vt_h.GHOSTTY_IMAGE_LAYER_BELOW_BACKGROUND());
 
             var rowIteratorPointer = arena.allocate(ValueLayout.ADDRESS);
             rowIteratorPointer.set(ValueLayout.ADDRESS, 0, rowIterator);
@@ -2321,7 +2202,6 @@ final class TerminalSession implements AutoCloseable {
             var rowCellsPointer = arena.allocate(ValueLayout.ADDRESS);
             rowCellsPointer.set(ValueLayout.ADDRESS, 0, rowCells);
             var style = GhosttyStyle.allocate(arena);
-            GhosttyStyle.size(style, GhosttyStyle.sizeof());
             var foreground = GhosttyColorRgb.allocate(arena);
             var background = GhosttyColorRgb.allocate(arena);
             var swappedColor = GhosttyColorRgb.allocate(arena);
@@ -2358,8 +2238,8 @@ final class TerminalSession implements AutoCloseable {
             var hasTextBlink = false;
 
             var splitCellRendering = false;
-            for (var placement : kittyPlacements) {
-                if (placement.z() >= KITTY_BELOW_BACKGROUND_Z && placement.z() < 0) {
+            for (var placement : placements) {
+                if (placement.layer() == ghostty_vt_h.GHOSTTY_IMAGE_LAYER_BELOW_TEXT()) {
                     splitCellRendering = true;
                     break;
                 }
@@ -2367,7 +2247,7 @@ final class TerminalSession implements AutoCloseable {
             for (var pass = 0; pass < (splitCellRendering ? 2 : 1); pass++) {
                 var backgroundOnly = splitCellRendering && pass == 0;
                 if (pass > 0) {
-                    drawKittyPlacements(graphics, kittyPlacements, KITTY_BELOW_BACKGROUND_Z, 0);
+                    drawKittyPlacements(graphics, metrics, ghostty_vt_h.GHOSTTY_IMAGE_LAYER_BELOW_TEXT());
                     rowIteratorPointer.set(ValueLayout.ADDRESS, 0, rowIterator);
                     requireGhosttySuccess(
                             ghostty_vt_h.ghostty_render_state_get(
@@ -2477,7 +2357,6 @@ final class TerminalSession implements AutoCloseable {
                             continue;
                         }
 
-                        GhosttyStyle.size(style, GhosttyStyle.sizeof());
                         requireGhosttySuccess(
                                 ghostty_vt_h.ghostty_render_state_row_cells_get(
                                         rowCells,
@@ -2509,7 +2388,8 @@ final class TerminalSession implements AutoCloseable {
                                     GhosttyColorRgb.sizeof());
                         }
 
-                        if (GhosttyStyle.inverse(style)) {
+                        var flags = GhosttyStyle.flags(style);
+                        if ((flags & ghostty_vt_h.GHOSTTY_STYLE_FLAG_INVERSE()) != 0) {
                             MemorySegment.copy(background, 0, swappedColor, 0, GhosttyColorRgb.sizeof());
                             MemorySegment.copy(foreground, 0, background, 0, GhosttyColorRgb.sizeof());
                             MemorySegment.copy(swappedColor, 0, foreground, 0, GhosttyColorRgb.sizeof());
@@ -2537,13 +2417,14 @@ final class TerminalSession implements AutoCloseable {
                             }
                         }
 
-                        var faint = GhosttyStyle.faint(style);
-                        var textBlinking = !GhosttyStyle.invisible(style) && GhosttyStyle.blink(style);
+                        var faint = (flags & ghostty_vt_h.GHOSTTY_STYLE_FLAG_FAINT()) != 0;
+                        var visible = (flags & ghostty_vt_h.GHOSTTY_STYLE_FLAG_INVISIBLE()) == 0;
+                        var textBlinking = visible && (flags & ghostty_vt_h.GHOSTTY_STYLE_FLAG_BLINK()) != 0;
                         hasTextBlink |= textBlinking;
                         var textBlinkHidden = textBlinking && !textBlinkVisible && faint;
                         var faintFactor = faint || (textBlinking && !textBlinkVisible) ? theme.faintOpacity() : 1.0;
 
-                        if (!GhosttyStyle.invisible(style) && !textBlinkHidden) {
+                        if (visible && !textBlinkHidden) {
                             var renderedText = new String(
                                     GhosttyBuffer.ptr(graphemeBuffer)
                                             .reinterpret(graphemeByteLength)
@@ -2554,10 +2435,12 @@ final class TerminalSession implements AutoCloseable {
                                 viewportX++;
                                 continue;
                             }
+                            var bold = (flags & ghostty_vt_h.GHOSTTY_STYLE_FLAG_BOLD()) != 0;
+                            var italic = (flags & ghostty_vt_h.GHOSTTY_STYLE_FLAG_ITALIC()) != 0;
                             if (cursor != null && viewportX == cursorX && viewportY == cursorY) {
                                 cursorText = renderedText;
-                                cursorBold = GhosttyStyle.bold(style);
-                                cursorItalic = GhosttyStyle.italic(style);
+                                cursorBold = bold;
+                                cursorItalic = italic;
                             }
                             var baseline = y + metrics.baselineOffsetPx();
                             if (!preeditCell) {
@@ -2568,13 +2451,14 @@ final class TerminalSession implements AutoCloseable {
                                 if (Character.charCount(codePoint) == renderedText.length() && codePoint >= 0x2580 && codePoint <= 0x259F) {
                                     drawBlockElement(graphics, codePoint, x, y, metrics, textColor);
                                 } else {
-                                    graphics.setFont(metrics.forStyle(GhosttyStyle.bold(style), GhosttyStyle.italic(style)));
+                                    graphics.setFont(metrics.forStyle(bold, italic));
                                     graphics.fillText(renderedText, x, baseline);
                                 }
-                                drawTextDecorations(graphics, x, y, metrics, style, selected, baseTextColor, textColor, theme, faintFactor);
-                                if (GhosttyStyle.underline(style) == ghostty_vt_h.GHOSTTY_SGR_UNDERLINE_NONE()
-                                        && !GhosttyStyle.strikethrough(style)
-                                        && !GhosttyStyle.overline(style)) {
+                                if ((flags & (ghostty_vt_h.GHOSTTY_STYLE_UNDERLINE_MASK()
+                                        | ghostty_vt_h.GHOSTTY_STYLE_FLAG_STRIKETHROUGH()
+                                        | ghostty_vt_h.GHOSTTY_STYLE_FLAG_OVERLINE())) != 0) {
+                                    drawTextDecorations(graphics, x, y, metrics, style, flags, selected, baseTextColor, textColor, theme, faintFactor);
+                                } else {
                                     var osc8Link = false;
                                     if (rowMayHaveHyperlink) {
                                         requireGhosttySuccess(
@@ -2625,7 +2509,7 @@ final class TerminalSession implements AutoCloseable {
             renderCursor(graphics, metrics, colors, focused, theme, cursorBlinkVisible, cursor, cursorText, cursorBold, cursorItalic);
             graphics.setFont(metrics.regular());
             renderPreedit(graphics, metrics, preedit, cursor, theme);
-            drawKittyPlacements(graphics, kittyPlacements, 0, Long.MAX_VALUE);
+            drawKittyPlacements(graphics, metrics, ghostty_vt_h.GHOSTTY_IMAGE_LAYER_ABOVE_TEXT());
 
             var scrollbarInfo = scrollbarInfo(width, height, scrollbarReservedWidthPx, minScrollbarHeightPx);
             if (scrollbarInfo != null && scrollbarInfo.scrollable()) {
@@ -2659,13 +2543,13 @@ final class TerminalSession implements AutoCloseable {
 
     private byte[] encodeMouseButton(int action, int button, double x, double y, short mods) {
         try (var arena = Arena.ofConfined()) {
-            ghostty_vt_h.ghostty_mouse_event_set_action(mouseEvent, action);
-            ghostty_vt_h.ghostty_mouse_event_set_button(mouseEvent, button);
-            ghostty_vt_h.ghostty_mouse_event_set_mods(mouseEvent, mods);
+            requireGhosttySuccess(ghostty_vt_h.ghostty_mouse_event_set_action(mouseEvent, action), "ghostty_mouse_event_set_action");
+            requireGhosttySuccess(ghostty_vt_h.ghostty_mouse_event_set_button(mouseEvent, button), "ghostty_mouse_event_set_button");
+            requireGhosttySuccess(ghostty_vt_h.ghostty_mouse_event_set_mods(mouseEvent, mods), "ghostty_mouse_event_set_mods");
             var position = GhosttyMousePosition.allocate(arena);
             GhosttyMousePosition.x(position, (float) x);
             GhosttyMousePosition.y(position, (float) y);
-            ghostty_vt_h.ghostty_mouse_event_set_position(mouseEvent, position);
+            requireGhosttySuccess(ghostty_vt_h.ghostty_mouse_event_set_position(mouseEvent, position), "ghostty_mouse_event_set_position");
 
             var written = arena.allocate(ValueLayout.JAVA_LONG);
             var buffer = arena.allocate(KEY_BUFFER_SIZE);
@@ -2704,7 +2588,7 @@ final class TerminalSession implements AutoCloseable {
             double heightPx,
             TerminalView.FontMetrics metrics,
             double scrollbarReservedWidthPx) {
-        ghostty_vt_h.ghostty_mouse_encoder_setopt_from_terminal(mouseEncoder, terminal);
+        requireGhosttySuccess(ghostty_vt_h.ghostty_mouse_encoder_set_from_terminal(mouseEncoder, terminal), "ghostty_mouse_encoder_set_from_terminal");
         try (var arena = Arena.ofConfined()) {
             var size = GhosttyMouseEncoderSize.allocate(arena);
             GhosttyMouseEncoderSize.size(size, GhosttyMouseEncoderSize.sizeof());
@@ -2716,22 +2600,20 @@ final class TerminalSession implements AutoCloseable {
             GhosttyMouseEncoderSize.padding_bottom(size, 0);
             GhosttyMouseEncoderSize.padding_right(size, (int) Math.ceil(scrollbarReservedWidthPx));
             GhosttyMouseEncoderSize.padding_left(size, 0);
-            ghostty_vt_h.ghostty_mouse_encoder_setopt(
-                    mouseEncoder,
-                    ghostty_vt_h.GHOSTTY_MOUSE_ENCODER_OPT_SIZE(),
-                    size);
+            requireGhosttySuccess(
+                    ghostty_vt_h.ghostty_mouse_encoder_set(mouseEncoder, ghostty_vt_h.GHOSTTY_MOUSE_ENCODER_OPT_SIZE(), size),
+                    "ghostty_mouse_encoder_set");
 
             var anyPressed = arena.allocate(ValueLayout.JAVA_BOOLEAN);
             anyPressed.set(ValueLayout.JAVA_BOOLEAN, 0, anyButtonPressed);
-            ghostty_vt_h.ghostty_mouse_encoder_setopt(
-                    mouseEncoder,
-                    ghostty_vt_h.GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED(),
-                    anyPressed);
+            requireGhosttySuccess(
+                    ghostty_vt_h.ghostty_mouse_encoder_set(mouseEncoder, ghostty_vt_h.GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED(), anyPressed),
+                    "ghostty_mouse_encoder_set");
         }
     }
 
     private void refreshKeyEncoder(boolean macOptionAsAlt) {
-        ghostty_vt_h.ghostty_key_encoder_setopt_from_terminal(keyEncoder, terminal);
+        requireGhosttySuccess(ghostty_vt_h.ghostty_key_encoder_set_from_terminal(keyEncoder, terminal), "ghostty_key_encoder_set_from_terminal");
         try (var arena = Arena.ofConfined()) {
             var option = arena.allocate(ValueLayout.JAVA_INT);
             option.set(
@@ -2740,16 +2622,14 @@ final class TerminalSession implements AutoCloseable {
                     macOptionAsAlt
                             ? ghostty_vt_h.GHOSTTY_OPTION_AS_ALT_TRUE()
                             : ghostty_vt_h.GHOSTTY_OPTION_AS_ALT_FALSE());
-            ghostty_vt_h.ghostty_key_encoder_setopt(
-                    keyEncoder,
-                    ghostty_vt_h.GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT(),
-                    option);
+            requireGhosttySuccess(
+                    ghostty_vt_h.ghostty_key_encoder_set(keyEncoder, ghostty_vt_h.GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT(), option),
+                    "ghostty_key_encoder_set");
         }
     }
 
     private MemorySegment activeSelection(Arena arena) {
         var selection = GhosttySelection.allocate(arena);
-        GhosttySelection.size(selection, GhosttySelection.sizeof());
         var result = ghostty_vt_h.ghostty_terminal_get(
                 terminal,
                 ghostty_vt_h.GHOSTTY_TERMINAL_DATA_SELECTION(),
@@ -2781,7 +2661,6 @@ final class TerminalSession implements AutoCloseable {
 
     private boolean applySelectionGestureEvent(Arena arena, MemorySegment event, boolean clearOnNoSelection) {
         var selection = GhosttySelection.allocate(arena);
-        GhosttySelection.size(selection, GhosttySelection.sizeof());
         var result = ghostty_vt_h.ghostty_selection_gesture_event(selectionGesture, terminal, event, selection);
         if (result == GHOSTTY_SUCCESS) {
             setActiveSelection(selection);
@@ -3069,7 +2948,6 @@ final class TerminalSession implements AutoCloseable {
 
     private MemorySegment gridRef(Selection.ScreenPoint point, Arena arena) {
         var gridRef = GhosttyGridRef.allocate(arena);
-        GhosttyGridRef.size(gridRef, GhosttyGridRef.sizeof());
         return writeGridRef(arena, point, gridRef) ? gridRef : null;
     }
 
@@ -3321,18 +3199,13 @@ final class TerminalSession implements AutoCloseable {
             double y,
             TerminalView.FontMetrics metrics,
             MemorySegment style,
+            short flags,
             boolean selected,
             Color baseTextColor,
             Color textColor,
             TerminalTheme theme,
             double faintFactor) {
-        var underline = GhosttyStyle.underline(style);
-        if (underline == ghostty_vt_h.GHOSTTY_SGR_UNDERLINE_NONE()
-                && !GhosttyStyle.strikethrough(style)
-                && !GhosttyStyle.overline(style)) {
-            return;
-        }
-
+        var underline = (flags & ghostty_vt_h.GHOSTTY_STYLE_UNDERLINE_MASK()) >>> ghostty_vt_h.GHOSTTY_STYLE_UNDERLINE_SHIFT();
         graphics.setLineWidth(1.0);
         graphics.setLineDashes(null);
         if (underline != ghostty_vt_h.GHOSTTY_SGR_UNDERLINE_NONE()) {
@@ -3343,11 +3216,11 @@ final class TerminalSession implements AutoCloseable {
             drawUnderline(graphics, x, y + metrics.cellHeightPx() - 2.5, metrics.cellWidthPx(), underline);
         }
         graphics.setStroke(textColor);
-        if (GhosttyStyle.strikethrough(style)) {
+        if ((flags & ghostty_vt_h.GHOSTTY_STYLE_FLAG_STRIKETHROUGH()) != 0) {
             var strikeY = y + Math.round(metrics.cellHeightPx() * 0.55);
             graphics.strokeLine(x, strikeY, x + metrics.cellWidthPx(), strikeY);
         }
-        if (GhosttyStyle.overline(style)) {
+        if ((flags & ghostty_vt_h.GHOSTTY_STYLE_FLAG_OVERLINE()) != 0) {
             graphics.strokeLine(x, y + 1.5, x + metrics.cellWidthPx(), y + 1.5);
         }
         graphics.setLineWidth(1.0);
@@ -3849,21 +3722,45 @@ final class TerminalSession implements AutoCloseable {
 
     }
 
-    private record CachedKittyImage(int imageId, Image image) {
+    private static final class ImageQuery {
+        private final Arena arena;
+        private final MemorySegment keys;
+        private final MemorySegment values;
+        private int count;
 
+        ImageQuery(Arena arena, int capacity) {
+            this.arena = arena;
+            keys = arena.allocate(ValueLayout.JAVA_INT, capacity);
+            values = arena.allocate(ValueLayout.ADDRESS, capacity);
+        }
+
+        MemorySegment field(int key) {
+            return field(key, ValueLayout.JAVA_INT);
+        }
+
+        MemorySegment field(int key, MemoryLayout layout) {
+            var value = arena.allocate(layout);
+            keys.setAtIndex(ValueLayout.JAVA_INT, count, key);
+            values.setAtIndex(ValueLayout.ADDRESS, count, value);
+            count++;
+            return value;
+        }
     }
 
     private record KittyPlacement(
             int imageId,
+            int layer,
             int z,
+            int column,
+            int row,
+            double offsetX,
+            double offsetY,
+            double width,
+            double height,
             double sourceX,
             double sourceY,
             double sourceWidth,
             double sourceHeight,
-            double destinationX,
-            double destinationY,
-            double destinationWidth,
-            double destinationHeight,
             Image image) {
 
     }
