@@ -1,14 +1,12 @@
 package io.github.vlaaad.ghosttyfx;
 
 import java.lang.foreign.Arena;
-import java.lang.foreign.FunctionDescriptor;
-import java.lang.foreign.Linker;
 import java.lang.foreign.MemoryLayout;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SegmentAllocator;
-import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
-import java.lang.invoke.MethodHandle;
+import java.nio.ByteOrder;
+import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -68,6 +66,7 @@ import javafx.application.Platform;
 import javafx.scene.Cursor;
 import javafx.scene.canvas.GraphicsContext;
 import javafx.scene.image.Image;
+import javafx.scene.image.PixelBuffer;
 import javafx.scene.image.PixelFormat;
 import javafx.scene.image.WritableImage;
 import javafx.scene.paint.Color;
@@ -112,6 +111,7 @@ final class TerminalSession implements AutoCloseable {
             Map.entry(ghostty_vt_h.GHOSTTY_MOUSE_SHAPE_NW_RESIZE(), Cursor.NW_RESIZE),
             Map.entry(ghostty_vt_h.GHOSTTY_MOUSE_SHAPE_SE_RESIZE(), Cursor.SE_RESIZE),
             Map.entry(ghostty_vt_h.GHOSTTY_MOUSE_SHAPE_SW_RESIZE(), Cursor.SW_RESIZE));
+    private static final ValueLayout.OfInt RGBA = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
     private static final long KITTY_IMAGE_STORAGE_LIMIT = 128L * 1024 * 1024;
     private static final long KITTY_APC_MAX_BYTES = 65L * 1024 * 1024;
     private static final double BLOCK_CURSOR_ALPHA = 0.5;
@@ -192,9 +192,10 @@ final class TerminalSession implements AutoCloseable {
     private final MemorySegment mouseEncoder;
     private final MemorySegment mouseEvent;
     private final MemorySegment selectionGesture;
+    private final MemorySegment selectionFormatter;
     private final MemorySegment xtversionString;
     private final ArrayList<Color> builtInPalette = new ArrayList<>(PALETTE_SIZE);
-    private Map<Long, Image> kittyImageCache = Map.of();
+    private Map<Integer, KittyImage> kittyImageCache = Map.of();
     private final Consumer<byte[]> terminalInput;
     private final Consumer<String> titleChanged;
     private final Consumer<String> pwdChanged;
@@ -212,6 +213,7 @@ final class TerminalSession implements AutoCloseable {
     private Progress currentProgress;
     private boolean renderHeld;
     private double scrollOffsetRows;
+    private long lastSelectionPressNanos;
 
     TerminalSession(
             int initialColumns,
@@ -271,9 +273,9 @@ final class TerminalSession implements AutoCloseable {
             requireGhosttySuccess(
                     ghostty_vt_h.ghostty_terminal_set(
                             terminal,
-                            ghostty_vt_h.GHOSTTY_TERMINAL_OPT_MODE(),
+                            ghostty_vt_h.GHOSTTY_TERMINAL_OPT_MODE_DEFAULT(),
                             mode),
-                    "ghostty_terminal_set(mode)");
+                    "ghostty_terminal_set(mode_default)");
 
             renderState = newAddress(arena, "ghostty_render_state_new", RENDER_STATE_ALLOCATOR);
             var overscan = GhosttyRenderStateOverscan.allocate(arena);
@@ -290,8 +292,18 @@ final class TerminalSession implements AutoCloseable {
             keyEncoder = newAddress(arena, "ghostty_key_encoder_new", KEY_ENCODER_ALLOCATOR);
             keyEvent = newAddress(arena, "ghostty_key_event_new", KEY_EVENT_ALLOCATOR);
             mouseEncoder = newAddress(arena, "ghostty_mouse_encoder_new", MOUSE_ENCODER_ALLOCATOR);
+            var enabled = arena.allocate(ValueLayout.JAVA_BOOLEAN);
+            enabled.set(ValueLayout.JAVA_BOOLEAN, 0, true);
+            requireGhosttySuccess(
+                    ghostty_vt_h.ghostty_mouse_encoder_set(mouseEncoder, ghostty_vt_h.GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL(), enabled),
+                    "ghostty_mouse_encoder_set(track_last_cell)");
             mouseEvent = newAddress(arena, "ghostty_mouse_event_new", MOUSE_EVENT_ALLOCATOR);
             selectionGesture = newAddress(arena, "ghostty_selection_gesture_new", SELECTION_GESTURE_ALLOCATOR);
+            selectionFormatter = newAddress(arena, "ghostty_formatter_terminal_new",
+                    (allocator, out) -> ghostty_vt_h.ghostty_formatter_terminal_new(allocator, out, terminal));
+            requireGhosttySuccess(
+                    ghostty_vt_h.ghostty_formatter_set(selectionFormatter, ghostty_vt_h.GHOSTTY_FORMATTER_OPT_UNWRAP(), enabled),
+                    "ghostty_formatter_set(unwrap)");
 
             requireGhosttySuccess(
                     ghostty_vt_h.ghostty_terminal_resize(
@@ -696,6 +708,7 @@ final class TerminalSession implements AutoCloseable {
         }
 
         try (callbackArena) {
+            ghostty_vt_h.ghostty_formatter_free(selectionFormatter);
             ghostty_vt_h.ghostty_selection_gesture_free(selectionGesture, terminal);
             ghostty_vt_h.ghostty_mouse_event_free(mouseEvent);
             ghostty_vt_h.ghostty_mouse_encoder_free(mouseEncoder);
@@ -816,6 +829,19 @@ final class TerminalSession implements AutoCloseable {
             requireGhosttySuccess(ghostty_vt_h.ghostty_terminal_scroll_viewport(terminal, behavior), "ghostty_terminal_scroll_viewport");
         }
         updateRenderState();
+    }
+
+    boolean mouseShiftCapture() {
+        try (var arena = Arena.ofConfined()) {
+            var capture = arena.allocate(ValueLayout.JAVA_BOOLEAN);
+            var result = ghostty_vt_h.ghostty_terminal_get(
+                    terminal, ghostty_vt_h.GHOSTTY_TERMINAL_DATA_MOUSE_SHIFT_CAPTURE(), capture);
+            if (result == ghostty_vt_h.GHOSTTY_NO_VALUE()) {
+                return false;
+            }
+            requireGhosttySuccess(result, "ghostty_terminal_get(mouse_shift_capture)");
+            return capture.get(ValueLayout.JAVA_BOOLEAN, 0);
+        }
     }
 
     boolean mouseTrackingEnabled() {
@@ -1127,39 +1153,31 @@ final class TerminalSession implements AutoCloseable {
                 return "";
             }
 
-            var pointer = arena.allocate(ValueLayout.ADDRESS);
             requireGhosttySuccess(
-                    ghostty_vt_h.ghostty_formatter_terminal_new(MemorySegment.NULL, pointer, terminal),
-                    "ghostty_formatter_terminal_new");
-            var formatter = pointer.get(ValueLayout.ADDRESS, 0);
+                    ghostty_vt_h.ghostty_formatter_set(selectionFormatter, ghostty_vt_h.GHOSTTY_FORMATTER_OPT_SELECTION(), selection),
+                    "ghostty_formatter_set(selection)");
+            var outputPointer = arena.allocate(ValueLayout.ADDRESS);
+            var outputLength = arena.allocate(ValueLayout.JAVA_LONG);
+            requireGhosttySuccess(
+                    ghostty_vt_h.ghostty_formatter_format_alloc(selectionFormatter, MemorySegment.NULL, outputPointer, outputLength),
+                    "ghostty_formatter_format_alloc");
+            var length = outputLength.get(ValueLayout.JAVA_LONG, 0);
+            if (length == 0) {
+                return "";
+            }
+            var output = outputPointer.get(ValueLayout.ADDRESS, 0);
             try {
-                var unwrap = arena.allocate(ValueLayout.JAVA_BOOLEAN);
-                unwrap.set(ValueLayout.JAVA_BOOLEAN, 0, true);
-                requireGhosttySuccess(
-                        ghostty_vt_h.ghostty_formatter_set(formatter, ghostty_vt_h.GHOSTTY_FORMATTER_OPT_UNWRAP(), unwrap),
-                        "ghostty_formatter_set(unwrap)");
-                requireGhosttySuccess(
-                        ghostty_vt_h.ghostty_formatter_set(formatter, ghostty_vt_h.GHOSTTY_FORMATTER_OPT_SELECTION(), selection),
-                        "ghostty_formatter_set(selection)");
-                var outputPointer = arena.allocate(ValueLayout.ADDRESS);
-                var outputLength = arena.allocate(ValueLayout.JAVA_LONG);
-                requireGhosttySuccess(
-                        ghostty_vt_h.ghostty_formatter_format_alloc(formatter, MemorySegment.NULL, outputPointer, outputLength),
-                        "ghostty_formatter_format_alloc");
-                var length = outputLength.get(ValueLayout.JAVA_LONG, 0);
-                if (length == 0) {
-                    return "";
-                }
-                var output = outputPointer.get(ValueLayout.ADDRESS, 0);
-                try {
-                    return new String(output.reinterpret(length).toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8);
-                } finally {
-                    ghostty_vt_h.ghostty_free(MemorySegment.NULL, output, length);
-                }
+                return new String(output.reinterpret(length).toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8);
             } finally {
-                ghostty_vt_h.ghostty_formatter_free(formatter);
+                ghostty_vt_h.ghostty_free(MemorySegment.NULL, output, length);
             }
         }
+    }
+
+    boolean canExtendSelection() {
+        // Leave rapid clicks to Ghostty's word and line selection gestures.
+        return System.nanoTime() - lastSelectionPressNanos > SELECTION_REPEAT_INTERVAL_NS
+                && selectionGestureClickCount() > 0 && hasSelection();
     }
 
     boolean selectionGesturePress(
@@ -1178,7 +1196,8 @@ final class TerminalSession implements AutoCloseable {
                 setSelectionGestureRef(event, ref);
                 setSelectionGesturePosition(event, arena, x, y);
                 setSelectionGestureDouble(event, arena, ghostty_vt_h.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_DISTANCE(), metrics.cellWidthPx());
-                setSelectionGestureLong(event, arena, ghostty_vt_h.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_TIME_NS(), SelectionGestureClock.now());
+                lastSelectionPressNanos = System.nanoTime();
+                setSelectionGestureLong(event, arena, ghostty_vt_h.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_TIME_NS(), lastSelectionPressNanos);
                 setSelectionGestureLong(event, arena, ghostty_vt_h.GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_INTERVAL_NS(), SELECTION_REPEAT_INTERVAL_NS);
                 return applySelectionGestureEvent(arena, event, true);
             } finally {
@@ -1990,6 +2009,28 @@ final class TerminalSession implements AutoCloseable {
         }
     }
 
+    private MemorySegment kittyGraphics(Arena arena) {
+        var pointer = arena.allocate(ValueLayout.ADDRESS);
+        requireGhosttySuccess(
+                ghostty_vt_h.ghostty_terminal_get(terminal, ghostty_vt_h.GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS(), pointer),
+                "ghostty_terminal_get(kitty_graphics)");
+        return pointer.get(ValueLayout.ADDRESS, 0);
+    }
+
+    long tickKittyAnimations(long nowMs) {
+        try (var arena = Arena.ofConfined()) {
+            var next = arena.allocate(ValueLayout.JAVA_LONG);
+            var result = ghostty_vt_h.ghostty_kitty_graphics_animation_tick(kittyGraphics(arena), nowMs, next);
+            if (result == ghostty_vt_h.GHOSTTY_NO_VALUE()) {
+                return Long.MAX_VALUE;
+            }
+            requireGhosttySuccess(result, "ghostty_kitty_graphics_animation_tick");
+            // A frame change invalidates image generations in the render snapshot.
+            updateRenderState();
+            return next.get(ValueLayout.JAVA_LONG, 0);
+        }
+    }
+
     private void updateKittyPlacements(Arena arena) {
         var generation = arena.allocate(ValueLayout.JAVA_LONG);
         requireGhosttySuccess(
@@ -2011,11 +2052,7 @@ final class TerminalSession implements AutoCloseable {
             return;
         }
 
-        var graphicsPointer = arena.allocate(ValueLayout.ADDRESS);
-        requireGhosttySuccess(
-                ghostty_vt_h.ghostty_terminal_get(terminal, ghostty_vt_h.GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS(), graphicsPointer),
-                "ghostty_terminal_get(kitty_graphics)");
-        var graphics = graphicsPointer.get(ValueLayout.ADDRESS, 0);
+        var graphics = kittyGraphics(arena);
         var query = new ImageQuery(arena, 15);
         var protocol = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_PROTOCOL());
         var id = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID());
@@ -2033,7 +2070,7 @@ final class TerminalSession implements AutoCloseable {
         var sourceWidth = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_WIDTH());
         var sourceHeight = query.field(ghostty_vt_h.GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_HEIGHT());
 
-        var visible = new HashMap<Long, Image>();
+        var visible = new HashMap<Integer, KittyImage>();
         var next = new ArrayList<KittyPlacement>();
         do {
             requireGhosttySuccess(
@@ -2043,13 +2080,13 @@ final class TerminalSession implements AutoCloseable {
                 continue;
             }
             var imageId = id.get(ValueLayout.JAVA_INT, 0);
-            var key = imageGeneration.get(ValueLayout.JAVA_LONG, 0);
-            var image = visible.computeIfAbsent(key, generationKey -> {
-                var cached = kittyImageCache.get(generationKey);
-                if (cached != null) {
+            var frame = visible.computeIfAbsent(imageId, key -> {
+                var version = imageGeneration.get(ValueLayout.JAVA_LONG, 0);
+                var cached = kittyImageCache.get(key);
+                if (cached != null && cached.generation == version) {
                     return cached;
                 }
-                var handle = ghostty_vt_h.ghostty_kitty_graphics_image(graphics, imageId);
+                var handle = ghostty_vt_h.ghostty_kitty_graphics_image(graphics, key);
                 if (handle.equals(MemorySegment.NULL)) {
                     return null;
                 }
@@ -2061,17 +2098,17 @@ final class TerminalSession implements AutoCloseable {
                 if (ghostty_vt_h.ghostty_kitty_graphics_image_get_multi(handle, pixels.count, pixels.keys, pixels.values, MemorySegment.NULL) != GHOSTTY_SUCCESS) {
                     return null;
                 }
-                return copyKittyImage(w.get(ValueLayout.JAVA_INT, 0), h.get(ValueLayout.JAVA_INT, 0),
+                return updateKittyImage(cached, version, w.get(ValueLayout.JAVA_INT, 0), h.get(ValueLayout.JAVA_INT, 0),
                         format.get(ValueLayout.JAVA_INT, 0), GhosttyString.ptr(data), GhosttyString.len(data));
             });
-            if (image != null) {
+            if (frame != null) {
                 next.add(new KittyPlacement(imageId, layer.get(ValueLayout.JAVA_INT, 0), z.get(ValueLayout.JAVA_INT, 0),
                         col.get(ValueLayout.JAVA_INT, 0), row.get(ValueLayout.JAVA_INT, 0),
                         Integer.toUnsignedLong(offsetX.get(ValueLayout.JAVA_INT, 0)), Integer.toUnsignedLong(offsetY.get(ValueLayout.JAVA_INT, 0)),
                         Integer.toUnsignedLong(width.get(ValueLayout.JAVA_INT, 0)), Integer.toUnsignedLong(height.get(ValueLayout.JAVA_INT, 0)),
                         Integer.toUnsignedLong(sourceX.get(ValueLayout.JAVA_INT, 0)), Integer.toUnsignedLong(sourceY.get(ValueLayout.JAVA_INT, 0)),
                         Integer.toUnsignedLong(sourceWidth.get(ValueLayout.JAVA_INT, 0)), Integer.toUnsignedLong(sourceHeight.get(ValueLayout.JAVA_INT, 0)),
-                        image));
+                        frame.image));
             }
         } while (ghostty_vt_h.ghostty_render_state_image_iterator_next(imageIterator));
         next.sort(KITTY_PLACEMENT_ORDER);
@@ -2080,66 +2117,63 @@ final class TerminalSession implements AutoCloseable {
         placementGeneration = current;
     }
 
-    private static Image copyKittyImage(int widthValue, int heightValue, int format, MemorySegment data, long dataLength) {
-        var width = Integer.toUnsignedLong(widthValue);
-        var height = Integer.toUnsignedLong(heightValue);
+    private static KittyImage updateKittyImage(KittyImage cached, long generation, int width, int height,
+                                              int format, MemorySegment data, long dataLength) {
+        var pixelCount = (long) width * height;
         var bytesPerPixel = format == ghostty_vt_h.GHOSTTY_KITTY_IMAGE_FORMAT_RGB()
                 ? 3
                 : format == ghostty_vt_h.GHOSTTY_KITTY_IMAGE_FORMAT_RGBA() ? 4 : 0;
-        if (width == 0
-                || height == 0
-                || width > Integer.MAX_VALUE
-                || height > Integer.MAX_VALUE
+        if (width <= 0
+                || height <= 0
+                || pixelCount > Integer.MAX_VALUE / 4
                 || bytesPerPixel == 0
-                || dataLength < 0
+                || dataLength != pixelCount * bytesPerPixel
                 || data.equals(MemorySegment.NULL)) {
             return null;
         }
 
-        final long expectedLength;
-        try {
-            expectedLength = Math.multiplyExact(Math.multiplyExact(width, height), bytesPerPixel);
-        } catch (ArithmeticException _) {
-            return null;
-        }
-        if (dataLength != expectedLength || expectedLength > Integer.MAX_VALUE) {
-            return null;
+        // Ghostty owns the source until the next write or animation tick. JavaFX draws later.
+        var source = data.reinterpret(dataLength);
+        if (cached != null && cached.pixels.getWidth() == width && cached.pixels.getHeight() == height
+                && Platform.isFxApplicationThread()) {
+            cached.pixels.updateBuffer(buffer -> {
+                copyKittyPixels(source, bytesPerPixel, buffer.getBuffer().array());
+                return null;
+            });
+            cached.generation = generation;
+            return cached;
         }
 
-        var pixelWidth = (int) width;
-        var pixelHeight = (int) height;
-        var source = data.reinterpret(dataLength).toArray(ValueLayout.JAVA_BYTE);
-        var image = new WritableImage(pixelWidth, pixelHeight);
+        // A detached view can be constructed off the FX thread. Fill the initial buffer before publishing it.
+        var argb = new int[(int) pixelCount];
+        copyKittyPixels(source, bytesPerPixel, argb);
+        return new KittyImage(generation, width, height, argb);
+    }
+
+    private static void copyKittyPixels(MemorySegment source, int bytesPerPixel, int[] argb) {
         if (bytesPerPixel == 3) {
-            image.getPixelWriter().setPixels(
-                    0,
-                    0,
-                    pixelWidth,
-                    pixelHeight,
-                    PixelFormat.getByteRgbInstance(),
-                    source,
-                    0,
-                    Math.multiplyExact(pixelWidth, 3));
-            return image;
+            for (var i = 0; i < argb.length; i++) {
+                var offset = i * 3;
+                var red = Byte.toUnsignedInt(source.get(ValueLayout.JAVA_BYTE, offset));
+                var green = Byte.toUnsignedInt(source.get(ValueLayout.JAVA_BYTE, offset + 1));
+                var blue = Byte.toUnsignedInt(source.get(ValueLayout.JAVA_BYTE, offset + 2));
+                argb[i] = 0xff000000 | red << 16 | green << 8 | blue;
+            }
+            return;
         }
 
-        var bgra = new byte[source.length];
-        for (var i = 0; i < source.length; i += 4) {
-            bgra[i] = source[i + 2];
-            bgra[i + 1] = source[i + 1];
-            bgra[i + 2] = source[i];
-            bgra[i + 3] = source[i + 3];
+        for (var i = 0; i < argb.length; i++) {
+            var rgba = source.getAtIndex(RGBA, i);
+            var alpha = rgba & 0xff;
+            if (alpha == 255) {
+                argb[i] = Integer.rotateRight(rgba, 8);
+            } else {
+                var red = ((rgba >>> 24) * alpha + 127) / 255;
+                var green = ((rgba >>> 16 & 0xff) * alpha + 127) / 255;
+                var blue = ((rgba >>> 8 & 0xff) * alpha + 127) / 255;
+                argb[i] = alpha << 24 | red << 16 | green << 8 | blue;
+            }
         }
-        image.getPixelWriter().setPixels(
-                0,
-                0,
-                pixelWidth,
-                pixelHeight,
-                PixelFormat.getByteBgraInstance(),
-                bgra,
-                0,
-                Math.multiplyExact(pixelWidth, 4));
-        return image;
     }
 
     private void drawKittyPlacements(GraphicsContext graphics, TerminalView.FontMetrics metrics, int layer) {
@@ -2553,7 +2587,11 @@ final class TerminalSession implements AutoCloseable {
     private byte[] encodeMouseButton(int action, int button, double x, double y, short mods) {
         try (var arena = Arena.ofConfined()) {
             requireGhosttySuccess(ghostty_vt_h.ghostty_mouse_event_set_action(mouseEvent, action), "ghostty_mouse_event_set_action");
-            requireGhosttySuccess(ghostty_vt_h.ghostty_mouse_event_set_button(mouseEvent, button), "ghostty_mouse_event_set_button");
+            if (action == ghostty_vt_h.GHOSTTY_MOUSE_ACTION_MOTION() && button == ghostty_vt_h.GHOSTTY_MOUSE_BUTTON_UNKNOWN()) {
+                requireGhosttySuccess(ghostty_vt_h.ghostty_mouse_event_clear_button(mouseEvent), "ghostty_mouse_event_clear_button");
+            } else {
+                requireGhosttySuccess(ghostty_vt_h.ghostty_mouse_event_set_button(mouseEvent, button), "ghostty_mouse_event_set_button");
+            }
             requireGhosttySuccess(ghostty_vt_h.ghostty_mouse_event_set_mods(mouseEvent, mods), "ghostty_mouse_event_set_mods");
             var position = GhosttyMousePosition.allocate(arena);
             GhosttyMousePosition.x(position, (float) x);
@@ -3591,43 +3629,6 @@ final class TerminalSession implements AutoCloseable {
         }
     }
 
-    private static final class SelectionGestureClock {
-
-        private SelectionGestureClock() {
-        }
-
-        private static long now() {
-            return HostPlatform.CURRENT.os() == HostPlatform.OS.WINDOWS
-                    ? WindowsPerformanceCounter.now()
-                    : System.nanoTime();
-        }
-    }
-
-    private static final class WindowsPerformanceCounter {
-
-        private static final MethodHandle QUERY_PERFORMANCE_COUNTER = Linker.nativeLinker().downcallHandle(
-                SymbolLookup.libraryLookup("kernel32", Arena.global()).findOrThrow("QueryPerformanceCounter"),
-                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
-
-        private WindowsPerformanceCounter() {
-        }
-
-        private static long now() {
-            try (var arena = Arena.ofConfined()) {
-                var counter = arena.allocate(ValueLayout.JAVA_LONG);
-                var result = (int) QUERY_PERFORMANCE_COUNTER.invokeExact(counter);
-                if (result == 0) {
-                    throw new IllegalStateException("QueryPerformanceCounter failed");
-                }
-                return counter.get(ValueLayout.JAVA_LONG, 0);
-            } catch (RuntimeException | Error exception) {
-                throw exception;
-            } catch (Throwable throwable) {
-                throw new IllegalStateException("QueryPerformanceCounter failed", throwable);
-            }
-        }
-    }
-
     @FunctionalInterface
     private interface Allocator {
 
@@ -3753,6 +3754,18 @@ final class TerminalSession implements AutoCloseable {
             values.setAtIndex(ValueLayout.ADDRESS, count, value);
             count++;
             return value;
+        }
+    }
+
+    private static final class KittyImage {
+        private final PixelBuffer<IntBuffer> pixels;
+        private final WritableImage image;
+        private long generation;
+
+        private KittyImage(long generation, int width, int height, int[] argb) {
+            this.generation = generation;
+            pixels = new PixelBuffer<>(width, height, IntBuffer.wrap(argb), PixelFormat.getIntArgbPreInstance());
+            image = new WritableImage(pixels);
         }
     }
 

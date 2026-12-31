@@ -3,6 +3,7 @@ package io.github.vlaaad.ghosttyfx;
 import com.pty4j.PtyProcess;
 import com.pty4j.PtyProcessBuilder;
 import com.pty4j.WinSize;
+import com.sun.javafx.stage.WindowHelper;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -60,6 +61,7 @@ import javafx.scene.control.Label;
 import javafx.scene.control.TextField;
 import javafx.scene.image.WritableImage;
 import javafx.scene.layout.HBox;
+import javafx.stage.Stage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeAll;
 import javafx.scene.paint.Color;
@@ -230,6 +232,11 @@ final class TerminalViewTest {
                 moveToCell(view, 1, 0);
                 assertSame(Cursor.CROSSHAIR, view.getCursor());
                 assertNull(view.getHoveredLink());
+                Event.fireEvent(view, new KeyEvent(KeyEvent.KEY_PRESSED, "", "", KeyCode.SHIFT, true, false, false, false));
+                assertSame(Cursor.HAND, view.getCursor());
+                Event.fireEvent(view, new KeyEvent(KeyEvent.KEY_RELEASED, "", "", KeyCode.SHIFT, false, false, false, false));
+                assertSame(Cursor.CROSSHAIR, view.getCursor());
+                assertNull(view.getHoveredLink());
                 return null;
             });
             terminal.emit("\u001B[?1000l\u001B]2;mouse-cursor-released\u001B\\");
@@ -256,6 +263,17 @@ final class TerminalViewTest {
                 assertTrue(view.isCursorBlinking());
                 return null;
             });
+        }
+    }
+
+    @Test
+    void fullResetRestoresGraphemeClusterMode() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = runOnFxThread(() -> new TerminalView((_, _) -> terminal))) {
+            var query = "\u001B[?2027$p";
+            terminal.emit(query + "\u001B[?2027l" + query + "\u001Bc" + query);
+            assertEquals("\u001B[?2027;1$y\u001B[?2027;2$y\u001B[?2027;1$y",
+                    terminal.inputSnapshot().toString(StandardCharsets.UTF_8));
         }
     }
 
@@ -713,6 +731,209 @@ final class TerminalViewTest {
     }
 
     @Test
+    void shiftDragSelectsLocallyWhileMouseTrackingStaysEnabled() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = runOnFxThread(() -> new TerminalView((_, _) -> terminal))) {
+            runOnFxThread(() -> cellColor(view, 0, 0));
+            terminal.emit("alpha beta\u001B[?1003h\u001B[?1006h\u001B]2;mouse-ready\u001B\\");
+            awaitTitle(view, "mouse-ready");
+            runOnFxThread(() -> {
+                dragSelection(view, 0, 4, true);
+                assertEquals("alpha", view.getInputMethodRequests().getSelectedText());
+                assertTrue(view.isMouseTrackingEnabled());
+                Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_MOVED, 1, 1, false, 1, true));
+                clickCell(view, 2, 0);
+                assertEquals("", view.getInputMethodRequests().getSelectedText());
+                return null;
+            });
+            assertEquals("\u001B[<39;1;1M\u001B[<0;3;1M\u001B[<0;3;1m", terminal.inputSnapshot().toString(StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    void releasingShiftBeforeMouseUpKeepsDragLocal() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = runOnFxThread(() -> new TerminalView((_, _) -> terminal))) {
+            runOnFxThread(() -> cellColor(view, 0, 0));
+            terminal.emit("alpha beta\u001B[?1002h\u001B[?1006h\u001B]2;mouse-ready\u001B\\");
+            awaitTitle(view, "mouse-ready");
+            runOnFxThread(() -> {
+                var y = cellY(view, 0, 0.5);
+                var end = cellX(view, 4, 0.8);
+                Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_PRESSED, cellX(view, 0, 0.1), y, true, 1, true));
+                Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_DRAGGED, end, y, true));
+                Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_RELEASED, end, y, false));
+                assertEquals("alpha", view.getInputMethodRequests().getSelectedText());
+                return null;
+            });
+            assertEquals(0, terminal.inputSnapshot().size());
+        }
+    }
+
+    @Test
+    void changingShiftDuringADragPreservesMouseReportingForEachButton() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = runOnFxThread(() -> new TerminalView((_, _) -> terminal))) {
+            runOnFxThread(() -> cellColor(view, 0, 0));
+            terminal.emit("\u001B[?1002h\u001B[?1006h\u001B]2;mouse-ready\u001B\\");
+            awaitTitle(view, "mouse-ready");
+            runOnFxThread(() -> {
+                var end = cellX(view, 2, 0.5);
+                for (var button : List.of(MouseButton.PRIMARY, MouseButton.MIDDLE, MouseButton.SECONDARY)) {
+                    for (var shift : List.of(false, true)) {
+                        Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_PRESSED, 1, 1, button, true, 1, shift));
+                        Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_DRAGGED, end, 1, button, true, 1, !shift));
+                        Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_RELEASED, end, 1, button, false, 1, !shift));
+                    }
+                }
+                return null;
+            });
+            assertEquals("\u001B[<0;1;1M\u001B[<36;3;1M\u001B[<4;3;1m"
+                    + "\u001B[<1;1;1M\u001B[<37;3;1M\u001B[<5;3;1m"
+                    + "\u001B[<2;1;1M\u001B[<38;3;1M\u001B[<6;3;1m",
+                    terminal.inputSnapshot().toString(StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    void mouseReleaseIsReportedAfterKeyboardFocusMovesAway() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = runOnFxThread(() -> new TerminalView((_, _) -> terminal))) {
+            terminal.emit("\u001B[?1002h\u001B[?1006h\u001B]2;mouse-ready\u001B\\");
+            awaitTitle(view, "mouse-ready");
+            runOnFxThread(() -> {
+                var stage = new Stage();
+                var root = new HBox(view);
+                stage.setScene(new Scene(root));
+                cellColor(view, 0, 0);
+                // Simulate window activation without taking desktop focus.
+                WindowHelper.setFocused(stage, true);
+                Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_PRESSED, 1, 1, true));
+                assertTrue(view.isFocused());
+                root.requestFocus();
+                assertTrue(root.isFocused());
+                Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_RELEASED, 1, 1, false));
+                return null;
+            });
+            assertEquals("\u001B[<0;1;1M\u001B[<0;1;1m", terminal.inputSnapshot().toString(StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    void applicationCanCaptureAndReleaseShiftDrags() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = runOnFxThread(() -> new TerminalView((_, _) -> terminal))) {
+            runOnFxThread(() -> cellColor(view, 0, 0));
+            terminal.emit("alpha beta\u001B[?1002h\u001B[?1006h\u001B[>1s\u001B]2;capture\u001B\\");
+            awaitTitle(view, "capture");
+            runOnFxThread(() -> {
+                dragSelection(view, 0, 4, true);
+                assertEquals("", view.getInputMethodRequests().getSelectedText());
+                return null;
+            });
+            terminal.emit("\u001B[>0s\u001B]2;release\u001B\\");
+            awaitTitle(view, "release");
+            runOnFxThread(() -> {
+                dragSelection(view, 0, 4, true);
+                assertEquals("alpha", view.getInputMethodRequests().getSelectedText());
+                return null;
+            });
+            assertEquals("\u001B[<4;1;1M\u001B[<36;5;1M\u001B[<4;5;1m", terminal.inputSnapshot().toString(StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    void shiftClickExtendsAndShrinksSelectionFromOriginalPress() throws Exception {
+        try (var view = createView("alpha beta")) {
+            awaitTerminalClosed(view);
+            runOnFxThread(() -> {
+                cellColor(view, 0, 0);
+                dragSelection(view, 0, 4);
+                assertEquals("alpha", view.getInputMethodRequests().getSelectedText());
+                return null;
+            });
+            // Shift-click extends only after the multi-click interval.
+            Thread.sleep(550);
+            runOnFxThread(() -> {
+                shiftClick(view, 9);
+                assertEquals("alpha beta", view.getInputMethodRequests().getSelectedText());
+                shiftClick(view, 2);
+                assertEquals("alp", view.getInputMethodRequests().getSelectedText());
+                return null;
+            });
+        }
+    }
+
+    @Test
+    void shiftClickPreservesWordAndLineMultiClicks() throws Exception {
+        try (var view = createView("alpha beta")) {
+            awaitTerminalClosed(view);
+            runOnFxThread(() -> {
+                cellColor(view, 0, 0);
+                shiftClick(view, 1);
+                shiftClick(view, 1);
+                assertEquals("alpha", view.getInputMethodRequests().getSelectedText());
+                shiftClick(view, 1);
+                assertEquals("alpha beta", view.getInputMethodRequests().getSelectedText());
+                return null;
+            });
+        }
+    }
+
+    @Test
+    void mouseTrackingSkipsSameCellDragsButPreservesClicksAndCellChanges() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = runOnFxThread(() -> new TerminalView((_, _) -> terminal))) {
+            runOnFxThread(() -> cellColor(view, 0, 0));
+            terminal.emit("\u001B[?1002h\u001B[?1006h\u001B]2;mouse-ready\u001B\\");
+            awaitTitle(view, "mouse-ready");
+            runOnFxThread(() -> {
+                dragSelection(view, 1, 1);
+                dragSelection(view, 1, 2);
+                return null;
+            });
+            assertEquals("\u001B[<0;2;1M\u001B[<0;2;1m"
+                    + "\u001B[<0;2;1M\u001B[<32;3;1M\u001B[<0;3;1m",
+                    terminal.inputSnapshot().toString(StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    void mouseTrackingReportsMotionWithoutButtonsOncePerCell() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = runOnFxThread(() -> new TerminalView((_, _) -> terminal))) {
+            runOnFxThread(() -> cellColor(view, 0, 0));
+            terminal.emit("\u001B[?1003h\u001B[?1006h\u001B]2;mouse-ready\u001B\\");
+            awaitTitle(view, "mouse-ready");
+            runOnFxThread(() -> {
+                moveToCell(view, 1, 0);
+                moveToCell(view, 1, 0);
+                moveToCell(view, 2, 0);
+                moveToCell(view, 1, 0);
+                return null;
+            });
+            assertEquals("\u001B[<35;2;1M\u001B[<35;3;1M\u001B[<35;2;1M",
+                    terminal.inputSnapshot().toString(StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    void pixelMouseTrackingReportsMotionWithinOneCell() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = runOnFxThread(() -> new TerminalView((_, _) -> terminal))) {
+            runOnFxThread(() -> cellColor(view, 0, 0));
+            terminal.emit("\u001B[?1003h\u001B[?1016h\u001B]2;mouse-ready\u001B\\");
+            awaitTitle(view, "mouse-ready");
+            runOnFxThread(() -> {
+                Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_MOVED, 1, 1, false));
+                Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_MOVED, 2, 1, false));
+                return null;
+            });
+            assertEquals("\u001B[<35;1;1M\u001B[<35;2;1M", terminal.inputSnapshot().toString(StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
     void smoothScrollingReportsOnlyWholeWheelStepsToMouseTrackingApplications() throws Exception {
         var terminal = new ControlledTerminal();
         try (var view = runOnFxThread(() -> new TerminalView((_, _) -> terminal))) {
@@ -873,6 +1094,83 @@ final class TerminalViewTest {
         }
     }
 
+    private static final String RED_BLUE_ANIMATION = "\u001B[?25l"
+            + "\u001B_Ga=T,f=24,i=1,s=2,v=2,c=1,r=1,C=1,q=2;/wAA/wAA/wAA/wAA\u001B\\"
+            + "\u001B_Ga=f,f=24,i=1,s=2,v=2,z=160,q=2;AAD/AAD/AAD/AAD/\u001B\\"
+            + "\u001B_Ga=a,i=1,r=1,z=160,q=2\u001B\\";
+
+    @Test
+    void kittyAnimationLoopsWithoutFurtherOutputAndCanStopAndRestart() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = runOnFxThread(() -> new TerminalView((_, _) -> terminal))) {
+            terminal.emit(RED_BLUE_ANIMATION);
+            awaitCellColor(view, 0, 0, Color.RED);
+
+            terminal.emit("\u001B_Ga=a,i=1,s=3,q=2\u001B\\");
+            awaitCellColor(view, 0, 0, Color.BLUE);
+            awaitCellColor(view, 0, 0, Color.RED);
+
+            terminal.emit("\u001B_Ga=a,i=1,s=1,c=2,q=2\u001B\\");
+            awaitCellColor(view, 0, 0, Color.BLUE);
+            Thread.sleep(240);
+            assertColor(Color.BLUE, runOnFxThread(() -> cellColor(view, 0, 0)));
+
+            terminal.emit("\u001B_Ga=a,i=1,s=3,q=2\u001B\\");
+            awaitCellColor(view, 0, 0, Color.RED);
+        }
+    }
+
+    @Test
+    void kittyAnimationWaitsForHiddenAncestorsAndWindowsToBecomeVisible() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = runOnFxThread(() -> new TerminalView((_, _) -> terminal))) {
+            var stage = runOnFxThread(() -> {
+                var root = new HBox(new HBox(view));
+                new Scene(root);
+                return new Stage();
+            });
+            terminal.emit(RED_BLUE_ANIMATION);
+            awaitCellColor(view, 0, 0, Color.RED);
+            runOnFxThread(() -> {
+                view.getScene().getRoot().setVisible(false);
+                return null;
+            });
+            terminal.emit("\u001B_Ga=a,i=1,s=3,v=2,q=2\u001B\\\u001B]2;playing\u0007");
+            awaitTitle(view, "playing");
+            Thread.sleep(320);
+            runOnFxThread(() -> {
+                view.getScene().getRoot().setVisible(true);
+                assertColor(Color.RED, cellColor(view, 0, 0));
+                stage.setScene(view.getScene());
+                return null;
+            });
+            Thread.sleep(320);
+            runOnFxThread(() -> {
+                assertColor(Color.RED, cellColor(view, 0, 0));
+                stage.setScene(null);
+                return null;
+            });
+            awaitCellColor(view, 0, 0, Color.BLUE);
+        }
+    }
+
+    @Test
+    void kittyAnimationRespectsSynchronizedOutputAndFiniteLoopCount() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = runOnFxThread(() -> new TerminalView((_, _) -> terminal))) {
+            terminal.emit(RED_BLUE_ANIMATION);
+            awaitCellColor(view, 0, 0, Color.RED);
+            terminal.emit("\u001B[?2026h\u001B_Ga=a,i=1,s=3,v=2,q=2\u001B\\\u001B]2;held\u0007");
+            awaitTitle(view, "held");
+            Thread.sleep(240);
+            assertColor(Color.RED, runOnFxThread(() -> cellColor(view, 0, 0)));
+            terminal.emit("\u001B[?2026l");
+            awaitCellColor(view, 0, 0, Color.BLUE);
+            Thread.sleep(240);
+            assertColor(Color.BLUE, runOnFxThread(() -> cellColor(view, 0, 0)));
+        }
+    }
+
     @Test
     void acceptsKittyImagesImmediatelyAfterResetAndAlternateScreenSwitch() throws Exception {
         var terminal = new ControlledTerminal();
@@ -883,6 +1181,24 @@ final class TerminalViewTest {
             awaitCellColor(view, 0, 0, Color.BLUE);
             terminal.emit("\u001B[?1049l");
             awaitCellColor(view, 0, 0, Color.RED);
+        }
+    }
+
+    @Test
+    void replacingVisibleKittyImageUpdatesAlphaFormatAndSize() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = runOnFxThread(() -> new TerminalView((_, _) -> terminal))) {
+            terminal.emit("\u001B[?25l\u001B_Ga=T,f=24,i=1,s=2,v=2,c=1,r=1,C=1,q=2;/wAA/wAA/wAA/wAA\u001B\\");
+            awaitCellColor(view, 0, 0, Color.RED);
+
+            terminal.emit("\u001B_Ga=T,f=32,i=1,s=2,v=2,c=1,r=1,C=1,q=2;PKrmgDyq5oA8quaAPKrmgA==\u001B\\");
+            awaitCellColor(view, 0, 0, Color.rgb(30, 85, 115));
+
+            terminal.emit("\u001B_Ga=T,f=32,i=1,s=2,v=2,c=1,r=1,C=1,q=2;/wAAAP8AAAD/AAAA/wAAAA==\u001B\\");
+            awaitCellColor(view, 0, 0, Color.BLACK);
+
+            terminal.emit("\u001B_Ga=T,f=24,i=1,s=3,v=2,c=1,r=1,C=1,q=2;/+AB/+AB/+AB/+AB/+AB/+AB\u001B\\");
+            awaitCellColor(view, 0, 0, Color.rgb(255, 224, 1));
         }
     }
 
@@ -1480,6 +1796,29 @@ final class TerminalViewTest {
                 assertEquals("", view.getInputMethodRequests().getSelectedText());
                 view.selectAll();
                 assertEquals(line + "\nend", view.getInputMethodRequests().getSelectedText());
+                return null;
+            });
+        }
+    }
+
+    @Test
+    void selectedTextFollowsSelectionAcrossTerminalReset() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = new TerminalView((_, _) -> terminal)) {
+            terminal.emit("alpha beta");
+            awaitText(view, "alpha beta");
+            runOnFxThread(() -> {
+                clickCell(view, 1, 0, 2);
+                assertEquals("alpha", view.getInputMethodRequests().getSelectedText());
+                return null;
+            });
+
+            terminal.emit("\u001Bcnew\u001B]2;reset-done\u0007");
+            awaitTitle(view, "reset-done");
+            runOnFxThread(() -> {
+                assertEquals("", view.getInputMethodRequests().getSelectedText());
+                view.selectAll();
+                assertEquals("new", view.getInputMethodRequests().getSelectedText());
                 return null;
             });
         }
@@ -3261,12 +3600,23 @@ final class TerminalViewTest {
     }
 
     private static void dragSelection(TerminalView view, int fromColumn, int toColumn) {
+        dragSelection(view, fromColumn, toColumn, false);
+    }
+
+    private static void dragSelection(TerminalView view, int fromColumn, int toColumn, boolean shift) {
         var fromX = cellX(view, fromColumn, 0.1);
         var toX = cellX(view, toColumn, 0.8);
         var y = cellY(view, 0, 0.5);
-        Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_PRESSED, fromX, y, true));
-        Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_DRAGGED, toX, y, true));
-        Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_RELEASED, toX, y, false));
+        Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_PRESSED, fromX, y, true, 1, shift));
+        Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_DRAGGED, toX, y, true, 1, shift));
+        Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_RELEASED, toX, y, false, 1, shift));
+    }
+
+    private static void shiftClick(TerminalView view, int column) {
+        var x = cellX(view, column, 0.8);
+        var y = cellY(view, 0, 0.5);
+        Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_PRESSED, x, y, true, 1, true));
+        Event.fireEvent(view, mouseEvent(MouseEvent.MOUSE_RELEASED, x, y, false, 1, true));
     }
 
     private static double cellX(TerminalView view, int column, double offset) {
@@ -3290,21 +3640,29 @@ final class TerminalViewTest {
     }
 
     private static MouseEvent mouseEvent(EventType<MouseEvent> eventType, double x, double y, boolean primaryButtonDown, int clickCount) {
+        return mouseEvent(eventType, x, y, primaryButtonDown, clickCount, false);
+    }
+
+    private static MouseEvent mouseEvent(EventType<MouseEvent> eventType, double x, double y, boolean primaryButtonDown, int clickCount, boolean shift) {
+        return mouseEvent(eventType, x, y, MouseButton.PRIMARY, primaryButtonDown, clickCount, shift);
+    }
+
+    private static MouseEvent mouseEvent(EventType<MouseEvent> eventType, double x, double y, MouseButton button, boolean down, int clickCount, boolean shift) {
         return new MouseEvent(
                 eventType,
                 x,
                 y,
                 x,
                 y,
-                MouseButton.PRIMARY,
+                button,
                 clickCount,
+                shift,
                 false,
                 false,
                 false,
-                false,
-                primaryButtonDown,
-                false,
-                false,
+                down && button == MouseButton.PRIMARY,
+                down && button == MouseButton.MIDDLE,
+                down && button == MouseButton.SECONDARY,
                 false,
                 false,
                 false,

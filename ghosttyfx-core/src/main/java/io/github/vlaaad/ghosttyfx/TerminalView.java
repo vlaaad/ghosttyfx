@@ -6,6 +6,7 @@ import java.lang.ref.WeakReference;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -40,6 +41,7 @@ import javafx.collections.ListChangeListener;
 import javafx.collections.ObservableList;
 import javafx.geometry.Point2D;
 import javafx.scene.Cursor;
+import javafx.scene.Node;
 import javafx.scene.Scene;
 import javafx.scene.canvas.Canvas;
 import javafx.scene.input.Clipboard;
@@ -60,6 +62,7 @@ import javafx.scene.text.FontPosture;
 import javafx.scene.text.FontWeight;
 import javafx.scene.text.Text;
 import javafx.scene.text.TextBoundsType;
+import javafx.stage.Stage;
 import javafx.stage.Window;
 import javafx.util.Duration;
 
@@ -100,6 +103,7 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
     private final Timeline renderHoldTimeout;
     private KeyInput.State keyInputState = KeyInput.initialState();
     private MouseInput.State mouseInputState = MouseInput.initialState();
+    private final EnumSet<MouseButton> reportedMouseButtons = EnumSet.noneOf(MouseButton.class);
     private SelectionDrag selectionDrag;
     private PointerPosition pointerPosition;
     private ActiveLink hoveredActiveLink;
@@ -845,6 +849,7 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
         if (event.isConsumed() || event.getTarget() != this) {
             return;
         }
+        refreshPointerShift(event.isShiftDown());
         if (applyTransition(KeyInput.onKeyPressed(
                 keyInputState,
                 HostPlatform.CURRENT,
@@ -858,6 +863,7 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
         if (event.getTarget() != this) {
             return;
         }
+        refreshPointerShift(event.isShiftDown());
         if (applyTransition(KeyInput.onKeyReleased(keyInputState, snapshot(event)))) {
             event.consume();
         }
@@ -893,23 +899,33 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
         }
     }
 
+    private boolean shiftSelects(boolean shiftDown) {
+        return shiftDown && !terminalSession.mouseShiftCapture();
+    }
+
     private void handleMousePressed(MouseEvent event) {
         requestFocus();
         event.consume();
-        pointerPosition = new PointerPosition(event.getX(), event.getY());
+        pointerPosition = new PointerPosition(event.getX(), event.getY(), event.isShiftDown());
         refreshHover(false);
+        // Keep each drag and release with whoever received the press, even if Shift or keyboard focus changes.
+        reportedMouseButtons.remove(event.getButton());
         if (event.getButton() == MouseButton.PRIMARY && isInScrollbar(event.getX())) {
             handleScrollbarPress(event.getY());
             return;
         }
 
-        if (isMouseTrackingEnabled() && !isInScrollbar(event.getX())) {
+        var shiftSelection = shiftSelects(event.isShiftDown());
+        if (isMouseTrackingEnabled() && !shiftSelection && !isInScrollbar(event.getX())) {
             setScrollbarHovered(false);
             clearHover(true);
-            clearSelection();
-            terminalSession.resetSelectionGesture();
-            stopSelectionAutoscroll();
-            mouseInputState = mouseInputState.withPressGesture(null);
+            if (event.getButton() == MouseButton.PRIMARY || !event.isPrimaryButtonDown()) {
+                clearSelection();
+                terminalSession.resetSelectionGesture();
+                stopSelectionAutoscroll();
+                mouseInputState = mouseInputState.withPressGesture(null);
+            }
+            reportedMouseButtons.add(event.getButton());
             writeReportedMousePress(event);
             return;
         }
@@ -927,11 +943,16 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
             return;
         }
 
+        var extend = shiftSelection && terminalSession.canExtendSelection();
         mouseInputState = mouseInputState.withPressGesture(new MouseInput.PressGesture(
                 TerminalSession.MouseButton.LEFT,
                 hit.screenPoint(),
-                activeLink(hit)));
+                extend ? null : activeLink(hit)));
         clearRenderedHover(false);
+        if (extend) {
+            dragSelectionTo(hit, event);
+            return;
+        }
         selectionDrag = null;
         terminalSession.selectionGesturePress(hit, event.getX(), event.getY(), fontMetrics.get());
         updateSelectionAutoscroll();
@@ -940,7 +961,7 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
 
     private void handleMouseDragged(MouseEvent event) {
         event.consume();
-        pointerPosition = new PointerPosition(event.getX(), event.getY());
+        pointerPosition = new PointerPosition(event.getX(), event.getY(), event.isShiftDown());
         refreshHover(false);
         if (mouseInputState.scrollbarDragging()) {
             if (!event.isPrimaryButtonDown()) {
@@ -953,9 +974,10 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
             return;
         }
 
-        if (isMouseTrackingEnabled() && !isInScrollbar(event.getX())) {
+        var reportedButton = reportedButtonDown(event);
+        if (reportedButton != MouseButton.NONE && isMouseTrackingEnabled() && !isInScrollbar(event.getX())) {
             setScrollbarHovered(false);
-            writeReportedMouseMotion(event);
+            writeReportedMouseMotion(event, reportedButton);
             return;
         }
 
@@ -971,6 +993,10 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
         }
 
         clearRenderedHover(false);
+        dragSelectionTo(hit, event);
+    }
+
+    private void dragSelectionTo(TerminalSession.CellHit hit, MouseEvent event) {
         var rectangle = isRectangleSelection(event);
         selectionDrag = new SelectionDrag(event.getX(), event.getY(), rectangle);
         terminalSession.selectionGestureDrag(hit, event.getX(), event.getY(), rectangle, fontMetrics.get(), getHeight());
@@ -983,23 +1009,22 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
         refreshHover(event);
         if (isMouseTrackingEnabled() && !isInScrollbar(event.getX())) {
             setScrollbarHovered(false);
-            writeReportedMouseMotion(event);
+            writeReportedMouseMotion(event, MouseButton.NONE);
             return;
         }
     }
 
     private void handleMouseReleased(MouseEvent event) {
         event.consume();
-        pointerPosition = new PointerPosition(event.getX(), event.getY());
-        stopScrollbarDrag();
+        pointerPosition = new PointerPosition(event.getX(), event.getY(), event.isShiftDown());
+        if (event.getButton() == MouseButton.PRIMARY) {
+            stopScrollbarDrag();
+        }
 
-        if (isMouseTrackingEnabled() && !isInScrollbar(event.getX())) {
+        if (reportedMouseButtons.remove(event.getButton()) && isMouseTrackingEnabled()) {
             setScrollbarHovered(false);
             clearHover(true);
             writeReportedMouseRelease(event);
-            mouseInputState = mouseInputState.withPressGesture(null);
-            terminalSession.resetSelectionGesture();
-            stopSelectionAutoscroll();
             return;
         }
 
@@ -1033,8 +1058,9 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
         pointerPosition = null;
         setScrollbarHovered(false);
         clearHover(true);
-        if (isMouseTrackingEnabled() && anyMouseButtonDown(event)) {
-            writeReportedMouseMotion(event);
+        var reportedButton = reportedButtonDown(event);
+        if (reportedButton != MouseButton.NONE && isMouseTrackingEnabled()) {
+            writeReportedMouseMotion(event, reportedButton);
         }
     }
 
@@ -1054,7 +1080,7 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
 
     private void handleScroll(ScrollEvent event) {
         event.consume();
-        pointerPosition = new PointerPosition(event.getX(), event.getY());
+        pointerPosition = new PointerPosition(event.getX(), event.getY(), event.isShiftDown());
         refreshHover(false);
         var overContent = !isInScrollbar(event.getX());
         var discrete = isDiscreteWheelScroll(mouseInputState.scrollGestureActive(), event);
@@ -1348,8 +1374,15 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
                 () -> match.link().action().accept(match.match()));
     }
 
+    private void refreshPointerShift(boolean shiftDown) {
+        if (pointerPosition != null && pointerPosition.shiftDown() != shiftDown) {
+            pointerPosition = new PointerPosition(pointerPosition.x(), pointerPosition.y(), shiftDown);
+            refreshHover(true);
+        }
+    }
+
     private void refreshHover(MouseEvent event) {
-        pointerPosition = new PointerPosition(event.getX(), event.getY());
+        pointerPosition = new PointerPosition(event.getX(), event.getY(), event.isShiftDown());
         refreshHover(true);
     }
 
@@ -1364,7 +1397,7 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
                 && scrollbar.scrollable());
 
         ActiveLink nextHover = null;
-        if (pointer != null && !(isMouseTrackingEnabled() && !isInScrollbar(pointer.x()))) {
+        if (pointer != null && (!isMouseTrackingEnabled() || shiftSelects(pointer.shiftDown()) || isInScrollbar(pointer.x()))) {
             var hit = contentHit(pointer.x(), pointer.y());
             if (hit != null) {
                 nextHover = activeLink(hit);
@@ -1498,9 +1531,9 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
                 anyMouseButtonDown(event)));
     }
 
-    private void writeReportedMouseMotion(MouseEvent event) {
+    private void writeReportedMouseMotion(MouseEvent event, MouseButton button) {
         writeBytes(terminalSession.encodeMouseMotion(
-                currentPressedMouseButton(event),
+                toTerminalMouseButton(button),
                 event.getX(),
                 event.getY(),
                 eventModifiers(event),
@@ -1520,17 +1553,17 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
         };
     }
 
-    private static TerminalSession.MouseButton currentPressedMouseButton(MouseEvent event) {
-        if (event.isPrimaryButtonDown()) {
-            return TerminalSession.MouseButton.LEFT;
+    private MouseButton reportedButtonDown(MouseEvent event) {
+        if (event.isPrimaryButtonDown() && reportedMouseButtons.contains(MouseButton.PRIMARY)) {
+            return MouseButton.PRIMARY;
         }
-        if (event.isSecondaryButtonDown()) {
-            return TerminalSession.MouseButton.RIGHT;
+        if (event.isSecondaryButtonDown() && reportedMouseButtons.contains(MouseButton.SECONDARY)) {
+            return MouseButton.SECONDARY;
         }
-        if (event.isMiddleButtonDown()) {
-            return TerminalSession.MouseButton.MIDDLE;
+        if (event.isMiddleButtonDown() && reportedMouseButtons.contains(MouseButton.MIDDLE)) {
+            return MouseButton.MIDDLE;
         }
-        return TerminalSession.MouseButton.UNKNOWN;
+        return MouseButton.NONE;
     }
 
     private static boolean anyMouseButtonDown(MouseEvent event) {
@@ -2225,10 +2258,29 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
         }
     }
 
+    private boolean canPlayKittyAnimations() {
+        var scene = getScene();
+        if (scene == null || terminalSession.renderHeld()) {
+            return false;
+        }
+        var window = scene.getWindow();
+        // A scene without a window can still be rendered via snapshot().
+        if (window != null && (!window.isShowing() || window instanceof Stage stage && stage.isIconified())) {
+            return false;
+        }
+        for (Node node = this; node != null; node = node.getParent()) {
+            if (!node.isVisible()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static final class ProcessOutputDrain extends AnimationTimer {
 
         private final WeakReference<TerminalView> terminalRef;
         private final AtomicBoolean drainScheduled = new AtomicBoolean();
+        private long nextKittyFrameMs = Long.MAX_VALUE;
         private boolean redrawPending;
         private boolean closed;
 
@@ -2276,6 +2328,8 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
                 terminal.terminalSession.writeToTerminal(bytes);
                 terminal.refreshHover(false);
                 redrawPending = true;
+                // Output can start or reschedule playback even when no image pixels changed.
+                nextKittyFrameMs = 0;
             }
 
             if (outputs.getLast() instanceof PtySession.Closed(var state)) {
@@ -2291,6 +2345,14 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
             if (terminal == null) {
                 stop();
                 return;
+            }
+
+            var nowMs = now / 1_000_000;
+            if (nowMs >= nextKittyFrameMs && terminal.canPlayKittyAnimations()) {
+                nextKittyFrameMs = terminal.terminalSession.tickKittyAnimations(nowMs);
+                if (!redrawPending && nextKittyFrameMs != Long.MAX_VALUE) {
+                    terminal.render();
+                }
             }
 
             if (redrawPending) {
@@ -2412,7 +2474,7 @@ public final class TerminalView extends AnchorPane implements AutoCloseable {
 
     }
 
-    private record PointerPosition(double x, double y) {
+    private record PointerPosition(double x, double y, boolean shiftDown) {
 
     }
 
