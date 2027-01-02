@@ -75,6 +75,8 @@ final class TerminalSession implements AutoCloseable {
 
     private static final int GHOSTTY_SUCCESS = 0;
     private static final int MAX_GRAPHEME_CODEPOINTS = 16;
+    /// Cells searched for links on each side of the viewport in a line that continues outside of it.
+    private static final int LINK_CONTEXT_CELLS = 2048;
     private static final short GRAPHEME_CLUSTER_MODE = 2027;
     private static final short SYNCHRONIZED_OUTPUT_MODE = 2026;
     private static final int KEY_BUFFER_SIZE = 256;
@@ -1468,7 +1470,8 @@ final class TerminalSession implements AutoCloseable {
             return null;
         }
 
-        var line = logicalLine(point);
+        // The window covers the viewport wherever the point is in it, so the links found are the underlined ones.
+        var line = logicalLine(point.y() - size.rows(), point.y(), point.y() + size.rows());
         if (line.text().isEmpty()) {
             return null;
         }
@@ -1661,7 +1664,7 @@ final class TerminalSession implements AutoCloseable {
             viewportRow++;
             if (!wrap.get(ValueLayout.JAVA_BOOLEAN, 0)) {
                 lines.add(lineStartsOutsideViewport
-                        ? logicalLine(new Selection.ScreenPoint(0, lineStartRow))
+                        ? logicalLine(lineStartRow, lineStartRow, viewportTop + viewportRow - 1)
                         : new LogicalLine(text.toString(), List.copyOf(points)));
                 text = new StringBuilder();
                 points = new ArrayList<>();
@@ -1669,7 +1672,7 @@ final class TerminalSession implements AutoCloseable {
             }
         }
         if (lineOpen) {
-            lines.add(logicalLine(new Selection.ScreenPoint(0, lineStartRow)));
+            lines.add(logicalLine(lineStartRow, lineStartRow, viewportTop + viewportRow - 1));
         }
         return lines;
     }
@@ -1849,29 +1852,33 @@ final class TerminalSession implements AutoCloseable {
         }
     }
 
-    LogicalLine logicalLine(Selection.ScreenPoint point) {
+    /// Returns the logical line that contains `row`, limited to the rows from `fromRow` to `toRow` plus
+    /// [#LINK_CONTEXT_CELLS] on each side: a logical line may be megabytes long, and is read on every redraw.
+    private LogicalLine logicalLine(int fromRow, int row, int toRow) {
         var columns = columnCount();
         var rows = totalRowCount();
-        if (columns <= 0 || rows <= 0 || point.y() >= rows) {
+        if (columns <= 0 || rows <= 0 || row >= rows) {
             return LogicalLine.empty();
         }
 
+        var contextRows = Math.ceilDiv(LINK_CONTEXT_CELLS, columns);
+        var firstRow = Math.max(0, fromRow - contextRows);
+        var lastRow = Math.min(rows - 1, toRow + contextRows);
         try (var arena = Arena.ofConfined()) {
-            var current = point;
-            while (current.y() > 0 && rowWrapContinuation(current, arena)) {
-                current = new Selection.ScreenPoint(current.x(), current.y() - 1);
+            var startRow = row;
+            while (startRow > firstRow && rowWrapContinuation(new Selection.ScreenPoint(0, startRow), arena)) {
+                startRow--;
             }
 
-            var startRow = current.y();
-            var endRow = current.y();
-            while (endRow + 1 < rows && rowWrap(new Selection.ScreenPoint(columns - 1, endRow), arena)) {
+            var endRow = row;
+            while (endRow < lastRow && rowWrap(new Selection.ScreenPoint(columns - 1, endRow), arena)) {
                 endRow++;
             }
 
             var text = new StringBuilder();
             var points = new ArrayList<Selection.ScreenPoint>();
-            for (var row = startRow; row <= endRow; row++) {
-                appendLogicalLineRow(text, points, row, columns, arena);
+            for (var lineRow = startRow; lineRow <= endRow; lineRow++) {
+                appendLogicalLineRow(text, points, lineRow, columns, arena);
             }
             return new LogicalLine(text.toString(), List.copyOf(points));
         }
