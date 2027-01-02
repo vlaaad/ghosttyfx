@@ -61,7 +61,6 @@ import io.github.vlaaad.ghostty.bindings.GhosttyTerminalTitleChangedFn;
 import io.github.vlaaad.ghostty.bindings.GhosttyTerminalWritePtyFn;
 import io.github.vlaaad.ghostty.bindings.GhosttyTerminalXtversionFn;
 import io.github.vlaaad.ghostty.bindings.ghostty_vt_h;
-import javafx.application.ColorScheme;
 import javafx.application.Platform;
 import javafx.scene.Cursor;
 import javafx.scene.canvas.GraphicsContext;
@@ -213,6 +212,7 @@ final class TerminalSession implements AutoCloseable {
     private Progress currentProgress;
     private boolean renderHeld;
     private double scrollOffsetRows;
+    private boolean darkTheme;
     private long lastSelectionPressNanos;
 
     TerminalSession(
@@ -439,6 +439,7 @@ final class TerminalSession implements AutoCloseable {
     }
 
     void applyTheme(TerminalTheme theme) {
+        darkTheme = luminance(theme.background()) < luminance(theme.foreground());
         try (var arena = Arena.ofConfined()) {
             var background = toNativeColor(theme.background(), arena);
             var foreground = toNativeColor(theme.foreground(), arena);
@@ -576,18 +577,17 @@ final class TerminalSession implements AutoCloseable {
     }
 
     private boolean reportColorScheme(MemorySegment terminal, MemorySegment userdata, MemorySegment outScheme) {
-        var scheme = Platform.getPreferences().getColorScheme();
-        if (scheme == null) {
-            return false;
-        }
-
         outScheme.set(
                 ValueLayout.JAVA_INT,
                 0,
-                scheme == ColorScheme.DARK
+                darkTheme
                         ? ghostty_vt_h.GHOSTTY_COLOR_SCHEME_DARK()
                         : ghostty_vt_h.GHOSTTY_COLOR_SCHEME_LIGHT());
         return true;
+    }
+
+    private static double luminance(Color color) {
+        return 0.2126 * color.getRed() + 0.7152 * color.getGreen() + 0.0722 * color.getBlue();
     }
 
     private MemorySegment reportXtversion(MemorySegment terminal, MemorySegment userdata) {

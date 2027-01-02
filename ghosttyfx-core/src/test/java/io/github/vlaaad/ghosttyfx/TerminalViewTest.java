@@ -1474,6 +1474,46 @@ final class TerminalViewTest {
     }
 
     @Test
+    void reportsColorSchemeOfTheme() throws Exception {
+        var terminal = new ControlledTerminal();
+        try (var view = new TerminalView((_, _) -> terminal)) {
+            runOnFxThread(() -> {
+                view.setTheme(themeWithColors(view.getTheme(), Color.BLACK, Color.WHITE));
+                return null;
+            });
+            terminal.emit("\u001B[?996n");
+            assertEquals("\u001B[?997;1n", terminal.inputSnapshot().toString(StandardCharsets.UTF_8));
+            runOnFxThread(() -> {
+                view.setTheme(themeWithColors(view.getTheme(), Color.WHITE, Color.BLACK));
+                return null;
+            });
+            terminal.emit("\u001B[?996n");
+            assertEquals("\u001B[?997;1n\u001B[?997;2n", terminal.inputSnapshot().toString(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static TerminalTheme themeWithColors(TerminalTheme theme, Color background, Color foreground) {
+        return new TerminalTheme(
+                background,
+                foreground,
+                theme.palette(),
+                theme.cursorColor(),
+                theme.cursorText(),
+                theme.selectionColor(),
+                theme.selectionText(),
+                theme.faintOpacity(),
+                theme.scrollbarColor(),
+                theme.scrollbarActiveColor(),
+                theme.searchMatchColor(),
+                theme.searchMatchBorderColor(),
+                theme.searchCurrentMatchColor(),
+                theme.searchCurrentMatchBorderColor(),
+                theme.matchedLinkUnderlineOpacity(),
+                theme.osc8LinkUnderlineOpacity(),
+                theme.hoveredLinkUnderlineOpacity());
+    }
+
+    @Test
     void osc8LinkWinsOverCustomLinkMatcher() throws Exception {
         var clicks = new AtomicInteger();
         var output = "\u001B]8;;https://example.test\u001B\\abc\u001B]8;;\u001B\\";
