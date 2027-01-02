@@ -1474,6 +1474,20 @@ final class TerminalViewTest {
     }
 
     @Test
+    void findsLinksAroundTheViewportInVeryLongLine() throws Exception {
+        var url = "https://example.test/" + "b".repeat(2500);
+        try (var view = createView("a".repeat(200_000) + " " + url + " end")) {
+            awaitText(view, "end");
+            runOnFxThread(() -> {
+                moveToCell(view, 1, 0);
+                var link = (TerminalLink.Regex) view.getHoveredLink();
+                assertEquals(url, link.match().group());
+                return null;
+            });
+        }
+    }
+
+    @Test
     void osc8LinkWinsOverCustomLinkMatcher() throws Exception {
         var clicks = new AtomicInteger();
         var output = "\u001B]8;;https://example.test\u001B\\abc\u001B]8;;\u001B\\";
